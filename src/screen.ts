@@ -25,9 +25,9 @@ export interface ScreenedResult {
 
 const PALETTE_FILTERS: Record<PaletteStrategy, FilterChoice[]> = {
   count: [0],
-  luminance: [0, 'minsum', 'brute'],
+  luminance: [0],
   occurrence: [0],
-  adjacency: [0, 'minsum', 'pairs'],
+  adjacency: [0],
 };
 
 const CHANNEL_FILTERS: FilterChoice[] = [0, 1, 2, 4, 'minsum', 'pairs', 'brute'];

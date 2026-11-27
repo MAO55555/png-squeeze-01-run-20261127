@@ -1,102 +1,114 @@
-// LZ77 hash chains and match finder for optimal parsing.
+// High-performance LZ77 with same-byte acceleration and compact Pareto match cache.
 
 const WINDOW_SIZE = 32768;
 const WINDOW_MASK = WINDOW_SIZE - 1;
-const HASH_SIZE = 65536;
+const HASH_SIZE = 32768;
 const HASH_MASK = HASH_SIZE - 1;
 const MIN_MATCH = 3;
 const MAX_MATCH = 258;
 
-export interface MatchCache {
-  maxLen: Uint16Array;
-  maxDist: Uint16Array;
-  altLen: Uint16Array;
-  altDist: Uint16Array;
-}
-
-/**
- * Find matches for all positions in `data` up to `maxChain` depth.
- */
-export function findMatches(data: Uint8Array, maxChain = 64): MatchCache {
+export function computeSame(data: Uint8Array): Uint16Array {
   const len = data.length;
-  const maxLen = new Uint16Array(len);
-  const maxDist = new Uint16Array(len);
-  const altLen = new Uint16Array(len);
-  const altDist = new Uint16Array(len);
-
-  if (len < MIN_MATCH) {
-    return { maxLen, maxDist, altLen, altDist };
-  }
-
-  const head = new Int32Array(HASH_SIZE).fill(-1);
-  const prev = new Int32Array(WINDOW_SIZE).fill(-1);
-
-  // Initialize first 2 bytes into hash
-  let h = ((data[0] << 5) ^ data[1]) & HASH_MASK;
-
-  for (let i = 0; i < len; i++) {
-    if (i <= len - MIN_MATCH) {
-      h = ((h << 5) ^ data[i + 2]) & HASH_MASK;
-      let matchPos = head[h];
-      prev[i & WINDOW_MASK] = matchPos;
-      head[h] = i;
-
-      let bestLen = 0;
-      let bestDist = 0;
-      let secondLen = 0;
-      let secondDist = 0;
-
-      let chain = 0;
-      const maxL = Math.min(MAX_MATCH, len - i);
-
-      while (matchPos !== -1 && chain < maxChain) {
-        const dist = i - matchPos;
-        if (dist > WINDOW_SIZE || dist <= 0) break;
-
-        // Fast rejection: check first and current best matching bytes
-        if (
-          data[matchPos + bestLen] === data[i + bestLen] &&
-          data[matchPos] === data[i]
-        ) {
-          // Count match length
-          let matchLen = 0;
-          while (matchLen < maxL && data[matchPos + matchLen] === data[i + matchLen]) {
-            matchLen++;
-          }
-
-          if (matchLen >= MIN_MATCH) {
-            if (matchLen > bestLen) {
-              if (bestLen >= MIN_MATCH && bestDist < dist) {
-                secondLen = bestLen;
-                secondDist = bestDist;
-              }
-              bestLen = matchLen;
-              bestDist = dist;
-              if (matchLen === MAX_MATCH) break;
-            } else if (matchLen > secondLen && dist < bestDist) {
-              secondLen = matchLen;
-              secondDist = dist;
-            }
-          }
-        }
-
-        matchPos = prev[matchPos & WINDOW_MASK];
-        chain++;
-      }
-
-      if (bestLen >= MIN_MATCH) {
-        maxLen[i] = bestLen;
-        maxDist[i] = bestDist;
-      }
-      if (secondLen >= MIN_MATCH) {
-        altLen[i] = secondLen;
-        altDist[i] = secondDist;
-      }
+  const same = new Uint16Array(len);
+  for (let i = len - 1; i >= 0; i--) {
+    if (i === len - 1) {
+      same[i] = 1;
+    } else if (data[i] === data[i + 1]) {
+      same[i] = Math.min(65535, same[i + 1] + 1);
     } else {
-      // Remaining bytes near end of buffer
-      prev[i & WINDOW_MASK] = -1;
+      same[i] = 1;
     }
   }
+  return same;
+}
 
-  return { maxLen, maxDist, altLen, altDist };
+export interface BlockMatches {
+  matchCount: Uint8Array;
+  matchLens: Uint16Array;  // (relPos << 3) + matchIdx
+  matchDists: Uint16Array; // (relPos << 3) + matchIdx
+}
+
+export function findBlockMatches(
+  data: Uint8Array,
+  blockStart: number,
+  blockEnd: number,
+  head: Int32Array,
+  prev: Int32Array,
+  same: Uint16Array,
+  maxChain = 128
+): BlockMatches {
+  const blockSize = blockEnd - blockStart;
+  const matchCount = new Uint8Array(blockSize);
+  const matchLens = new Uint16Array(blockSize << 3);
+  const matchDists = new Uint16Array(blockSize << 3);
+
+  for (let pos = blockStart; pos < blockEnd; pos++) {
+    const relPos = pos - blockStart;
+    if (pos > blockEnd - MIN_MATCH) continue;
+
+    const h = ((data[pos] << 10) ^ (data[pos + 1] << 5) ^ data[pos + 2]) & HASH_MASK;
+    let matchPos = head[h];
+    prev[pos & WINDOW_MASK] = matchPos;
+    head[h] = pos;
+
+    const maxL = Math.min(MAX_MATCH, blockEnd - pos);
+    const base = relPos << 3;
+
+    let bestLen = 0;
+    let count = 0;
+    const sameRun = same[pos];
+
+    // Same-byte shortcut: distance 1 is only valid if previous byte is identical
+    if (pos > 0 && data[pos - 1] === data[pos] && sameRun >= MIN_MATCH) {
+      const runL = Math.min(maxL, sameRun);
+      matchLens[base] = runL;
+      matchDists[base] = 1;
+      count = 1;
+      bestLen = runL;
+      if (bestLen === MAX_MATCH) {
+        matchCount[relPos] = count;
+        continue;
+      }
+    }
+
+    let chain = 0;
+    while (matchPos !== -1 && chain < maxChain) {
+      const dist = pos - matchPos;
+      if (dist > WINDOW_SIZE || dist <= 0) break;
+
+      // Candidate must match first byte and 3-byte prefix
+      if (
+        data[matchPos] === data[pos] &&
+        data[matchPos + 1] === data[pos + 1] &&
+        data[matchPos + 2] === data[pos + 2]
+      ) {
+        if (bestLen < MIN_MATCH || data[matchPos + bestLen] === data[pos + bestLen]) {
+          let l = Math.min(sameRun, same[matchPos]);
+          while (l < maxL && data[matchPos + l] === data[pos + l]) {
+            l++;
+          }
+
+          if (l > bestLen) {
+            if (count < 8) {
+              matchLens[base + count] = l;
+              matchDists[base + count] = dist;
+              count++;
+            } else {
+              matchLens[base + 7] = l;
+              matchDists[base + 7] = dist;
+            }
+            bestLen = l;
+            if (l === MAX_MATCH) break;
+          }
+        }
+      }
+
+      matchPos = prev[matchPos & WINDOW_MASK];
+      chain++;
+    }
+
+    matchCount[relPos] = count;
+  }
+
+  return { matchCount, matchLens, matchDists };
 }

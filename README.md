@@ -27,15 +27,17 @@ Screens raster scanlines across standard PNG filter methods:
 
 ### 3. Pure-JS Zopfli-Style Optimal-Parsing Deflate
 Employs an iterative optimal-parsing compression engine written in pure JavaScript:
-- **LZ77 Hash Chains**: 32 KiB window, 65,536 hash buckets, bounded deterministic chain depth.
-- **Shortest-Path Dynamic Programming**: Forward DP over the LZ77 match graph evaluating Pareto-optimal match lengths, sub-lengths, and literals.
-- **Statistical Cost Feedback Loop**: Starts with fixed Huffman code costs and iteratively updates literal, length, and distance symbol costs based on exact frequency distributions of previous parse tokens.
+- **LZ77 Hash Chains with Same-Byte Acceleration**: 32 KiB window, 32,768 hash buckets, bounded deterministic chain depth. Flat screenshot regions (runs of identical bytes $\ge 3$) are accelerated using an $O(N)$ run array (`computeSame`) with distance-1 match shortcuts.
+- **Compact Pareto Match Cache**: Records only Pareto-optimal match candidates where distance increases strictly as length increases, capped at 8 entries per position. Requires only ~4 MB per 100,000 bytes, avoiding garbage collection overhead.
+- **Shortest-Path Dynamic Programming**: Forward DP over the LZ77 match graph evaluating Pareto-optimal matches, direct small sublengths (3..16), near-maximum boundaries, and literals.
+- **Statistical Cost Feedback Loop**: Starts with greedy-pass token frequency statistics and iteratively refines literal, length, and distance symbol costs based on exact frequency distributions of previous parse tokens.
 - **Length-Limited Huffman Codes**: Implements the exact $O(L \cdot N)$ **Package-Merge algorithm** (Larmore & Hirschberg) to generate optimal prefix trees with depths capped at 15 bits for literals/distances and 7 bits for code lengths.
+- **Block Splitting & Dynamic vs Fixed Huffman**: Supports 2-block Deflate splitting for structured screenshot regions and evaluates Dynamic vs Fixed Huffman encoding per block to minimize header overhead.
 - **Dynamic Tree Headers**: Optimal RLE compression of code length sequences using codes 16, 17, and 18.
 - **Safe Fallback**: Compares custom Zopfli bitstream against Node's zlib-9; always selects whichever stream is smaller.
 
 ### 4. Deterministic Budgeting & Roundtrip Verification
-- **Strictly Deterministic**: No clock reads (`Date.now`, `performance.now`, `process.hrtime` are forbidden). All search limits and iteration counts are pure deterministic functions of image dimensions and colour type.
+- **Strictly Deterministic**: No clock reads (`Date.now`, `performance.now`, `process.hrtime` are forbidden). All search limits, block modes, and iteration counts are pure deterministic functions of image dimensions, colour type, and screened filter choice.
 - **Lossless Self-Verification**: Every generated PNG is decoded with the contest's verified decoder and checked byte-for-byte against the original RGBA buffer. If any discrepancy occurs, the engine immediately falls back to a verified safe encoding.
 
 ---
@@ -59,9 +61,9 @@ Employs an iterative optimal-parsing compression engine written in pure JavaScri
     └── deflate/
         ├── bitstream.ts# LSB-first bitstream writer
         ├── tables.ts   # RFC 1951 Deflate constants, extra bits, and code LUTs
-        ├── huffman.ts  # Package-merge length-limited tree & RLE header encoder
-        ├── lz77.ts     # Rolling hash, chained hash table match finder
-        └── zopfli.ts   # DP optimal parser with statistical cost feedback loop
+        ├── huffman.ts  # Package-merge length-limited tree, dynamic & fixed block headers
+        ├── lz77.ts     # Rolling hash, chained hash table, same-byte run acceleration
+        └── zopfli.ts   # DP optimal parser, Pareto match cache, block splitting, feedback loop
 ```
 
 ---
@@ -71,9 +73,18 @@ Employs an iterative optimal-parsing compression engine written in pure JavaScri
 On the 8 practice screenshot instances:
 - **Baseline (fixed-paeth)**: Score 420,399
 - **Scale Compressor (zlib-6 screen)**: Score 666,667
-- **png-squeeze-01**: **Score 709,098** (All 8 instances answered and verified lossless)
-- **Runtime**: **~31.6s total** on 1 CPU (well within the $\le 40$s target)
-- **Determinism**: 100% bit-for-bit identical output verified across runs
+- **Round 1 Compressor**: Score 709,098
+- **png-squeeze-01 (Round 2)**: **Score 739,068** (All 8 instances answered and verified lossless)
+  - `i001` (flat): **751,538** (11,822 bytes)
+  - `i002` (rich colour): **736,413** (49,302 bytes)
+  - `i003` (transparent): **714,807** (100,101 bytes)
+  - `i004` (grey): **741,148** (98,173 bytes)
+  - `i005` (flat): **786,388** (15,316 bytes)
+  - `i006` (rich colour): **719,054** (170,734 bytes)
+  - `i007` (transparent): **716,141** (59,514 bytes)
+  - `i008` (grey): **747,059** (23,574 bytes)
+- **Runtime**: **35.2s total** on 1 CPU (`taskset -c 0`), well within the $\le 40$s target.
+- **Determinism**: 100% bit-for-bit identical output verified across runs (`diff -r` matched cleanly).
 
 ---
 

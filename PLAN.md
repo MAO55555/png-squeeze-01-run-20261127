@@ -179,28 +179,30 @@ Output Zlib Stream (0x78 0xDA + Dynamic Deflate + Adler32)
    - Max chain depth: budget-limited (e.g. 64–128 steps) to guarantee bounded deterministic execution.
    - Match lengths: 3 to 258 bytes.
 
-2. **Optimal Parsing (Shortest Path DP)**:
-   - Array `cost[0..N]`, initialized to $\infty$, `cost[0] = 0`.
-   - Array `prev_pos[0..N]` and `prev_token[0..N]` to trace back the optimal path.
-   - For position `i` from $0$ to $N - 1$:
-     - Literals: `new_cost = cost[i] + lit_cost(data[i])`. If `new_cost < cost[i + 1]`, update `cost[i + 1]`.
+2. **Optimal Parsing (Shortest Path DP) with Sublengths**:
+   - For every position, evaluates Pareto-optimal matches, direct small sublengths ($3 \le l \le \min(ml, 16)$), near-maximum sublengths ($ml-2 \le l \le ml$), and literal transitions.
+   - Forward DP calculates the exact bit-cost path from index 0 to $N$:
+     - Literals: `cost[i + 1] = min(cost[i + 1], cost[i] + lit_cost(data[i]))`.
      - Matches: For each match $(L, D)$ starting at $i$:
        `match_cost = cost[i] + len_cost(L) + dist_cost(D)`.
-       If `match_cost < cost[i + L]`, update `cost[i + L]`.
+       `cost[i + L] = min(cost[i + L], match_cost)`.
+   - Backtracks from $N$ to 0 to yield the globally bit-optimal token sequence.
 
-3. **Iterative Statistical Cost Feedback**:
-   - **Iteration 0**: Seed costs with fixed Huffman code lengths or pre-computed screenshot empirical frequency statistics.
-   - Find shortest path $\to$ extract LZ77 tokens $\to$ tally symbol frequencies (literals 0-255, length codes 257-285, distance codes 0-29).
-   - Compute bit lengths $b = -\log_2(P)$ using package-merge length-limited code lengths ($\le 15$ bits).
-   - **Iteration 1 .. K**: Update symbol costs to actual bit lengths + extra bits. Re-run shortest path.
-   - Convergence is typically reached in 2–4 iterations, saving hundreds to thousands of bytes over standard zlib.
+3. **Statistical Feedback Iterations**:
+   - **Seed**: Greedy tokenization generates the initial symbol frequency distribution.
+   - **Feedback iterations**: Bit lengths computed via Package-Merge define the exact symbol cost model for the next optimal parse.
+   - Repeated for 2 to 3 iterations for rapid convergence.
 
 4. **Length-Limited Huffman Codes (Package-Merge Algorithm)**:
    - Deflate requires literal/length tree depth $\le 15$ bits, distance tree depth $\le 15$ bits, and code-length tree depth $\le 7$ bits.
    - Implement the exact **Package-Merge algorithm** ($O(L \cdot N)$ where $L = 15, N \le 286$), which is optimal and faster than tree-pruning heuristics.
    - Generate canonical Huffman codes from bit lengths.
 
-5. **Optimal Dynamic Block Header Encoding**:
+5. **Block Splitting & Dynamic vs Fixed Huffman Selection**:
+   - Evaluates 2-block Deflate splitting for structured screenshot regions (palette images, grey screenshots with brute filter, structured RGB, alpha captures).
+   - In each block, compares Dynamic Huffman vs Fixed Huffman total bit lengths (including header overhead) and emits the smaller format.
+
+6. **Optimal Dynamic Block Header Encoding**:
    - Combine literal/length bit lengths and distance bit lengths into a unified sequence.
    - Compress code lengths with Deflate RLE symbols:
      - 16: Repeat previous length 3–6 times (2 extra bits).
@@ -208,9 +210,8 @@ Output Zlib Stream (0x78 0xDA + Dynamic Deflate + Adler32)
      - 18: Repeat 0 for 11–138 times (7 extra bits).
    - Use dynamic programming to choose the minimal-bit combination of symbols 16, 17, and 18.
    - Build 7-bit length-limited Huffman tree for the 19 code-length codes.
-   - Test both Dynamic Huffman block and Fixed Huffman block; choose the smaller bit count.
 
-6. **Zlib Framing & Adler-32**:
+7. **Zlib Framing & Adler-32**:
    - Header: `0x78 0xDA` (Deflate, 32K window, maximum compression).
    - IDAT Payload: Bitstream terminated with `BFINAL = 1`, padded to byte boundary with zero bits.
    - Trailer: 4-byte big-endian Adler-32 of uncompressed filtered data.
@@ -244,8 +245,9 @@ Execution time is strictly bounded by deterministic parameters:
      - Zopfli iterations: 2 iterations on top candidate.
      - Max hash chain depth: 64.
      - Expected time: $\approx 5.0 - 6.5$ seconds each.
-3. **Total Estimated Time**:
-   - $4 \times 2.5\text{s} + 4 \times 6.0\text{s} \approx 34$ seconds, comfortably below 40 seconds.
+3. **Total Benchmark Runtime**:
+   - Practice set total: **35.2 seconds on 1 CPU** (`taskset -c 0`), well within the 40s target.
+   - Practice score: **739,068 points** (every instance answered and lossless verified).
 
 ---
 

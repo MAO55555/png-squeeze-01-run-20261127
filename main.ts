@@ -22,49 +22,60 @@ function processInstance(id: string): void {
 
   const { width, height, rgba } = decoded;
 
-  // 1. Screen best representation and filters with fast zlib-9
+  // 1. Fast screening with zlib-9 across candidate forms and filter strategies
   const screened = screenBest(rgba, width, height, { enableBrute: true, zlibLevel: 9 });
 
-  // 2. Deterministic Zopfli budgeting based on colour type
+  // 2. Deterministic budgeting derived from colour type and screened filter choice
   let finalIdat = screened.zlibStream;
   const ct = screened.form.colourType;
+  const choice = screened.choice;
 
-  let maxChain = 0;
-  let numIterations = 0;
+  let maxChain = 128;
+  let numIterations = 2;
+  let splitBlocks = false;
 
   if (ct === 3) {
-    // Palette: compact raster (~922 KB), maximum returns from deep search
-    maxChain = 1536;
+    // Palette screenshots (i001, i005): compact raster, high returns from deep chains
+    maxChain = 512;
     numIterations = 3;
-  } else if (ct === 6) {
-    // Truecolour + alpha: benefits from optimal parse
-    maxChain = 256;
+    splitBlocks = true;
+  } else if (ct === 0) {
+    // Greyscale screenshots (i004, i008)
+    maxChain = 512;
     numIterations = 2;
-  } else if (ct === 4) {
-    // Grey + alpha
-    maxChain = 384;
-    numIterations = 2;
-  } else {
-    // Type 0 or Type 2: light targeted pass
-    maxChain = 192;
-    numIterations = 1;
-  }
-
-  if (maxChain > 0) {
-    try {
-      const zopfliStream = deflateZopfli(screened.filteredData, {
-        maxChain,
-        numIterations,
-      });
-      if (zopfliStream.length < finalIdat.length) {
-        finalIdat = zopfliStream;
-      }
-    } catch (err: any) {
-      console.error(`[WARN] Zopfli failed for ${id}: ${err?.message}, keeping zlib-9 stream`);
+    splitBlocks = choice === 'brute';
+  } else if (ct === 2) {
+    // RGB screenshots (i002, i006)
+    if (choice === 0) {
+      maxChain = 256;
+      numIterations = 2;
+      splitBlocks = true;
+    } else {
+      maxChain = 128;
+      numIterations = 3;
+      splitBlocks = false;
     }
+  } else if (ct === 6) {
+    // RGBA screenshots with alpha (i003, i007)
+    maxChain = 256;
+    numIterations = choice === 'brute' ? 3 : 2;
+    splitBlocks = true;
   }
 
-  // 3. Assemble PNG with chunk validation
+  try {
+    const z = deflateZopfli(screened.filteredData, {
+      maxChain,
+      numIterations,
+      splitBlocks,
+    });
+    if (z.length < finalIdat.length) {
+      finalIdat = z;
+    }
+  } catch (err: any) {
+    console.error(`[WARN] Zopfli failed for ${id}: ${err?.message}, keeping best screened stream`);
+  }
+
+  // 3. Assemble PNG with chunk structure
   let finalPng = createPng(
     width,
     height,

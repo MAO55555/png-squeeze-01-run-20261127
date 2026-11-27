@@ -1,6 +1,6 @@
 // Package-Merge algorithm for length-limited Huffman codes,
-// canonical code generator, and dynamic block header encoder.
-import { CL_ORDER, reverseBits } from './tables.ts';
+// canonical code generator, and dynamic/fixed block header encoder.
+import { CL_ORDER, reverseBits, LENGTH_TO_CODE, LENGTH_TO_EXTRA, DIST_TO_CODE, DIST_TO_EXTRA } from './tables.ts';
 import { BitWriter } from './bitstream.ts';
 
 interface LeafItem {
@@ -15,6 +15,34 @@ interface PackageItem {
 
 type Item = LeafItem | PackageItem;
 
+// Precomputed Fixed Huffman codes (RFC 1951, Section 3.2.6)
+export const FIXED_LIT_LENS = new Uint8Array(288);
+export const FIXED_LIT_CODES = new Uint16Array(288);
+export const FIXED_DIST_LENS = new Uint8Array(32).fill(5);
+export const FIXED_DIST_CODES = new Uint16Array(32);
+
+(() => {
+  for (let i = 0; i <= 143; i++) {
+    FIXED_LIT_LENS[i] = 8;
+    FIXED_LIT_CODES[i] = reverseBits(48 + i, 8);
+  }
+  for (let i = 144; i <= 255; i++) {
+    FIXED_LIT_LENS[i] = 9;
+    FIXED_LIT_CODES[i] = reverseBits(400 + (i - 144), 9);
+  }
+  for (let i = 256; i <= 279; i++) {
+    FIXED_LIT_LENS[i] = 7;
+    FIXED_LIT_CODES[i] = reverseBits(i - 256, 7);
+  }
+  for (let i = 280; i <= 287; i++) {
+    FIXED_LIT_LENS[i] = 8;
+    FIXED_LIT_CODES[i] = reverseBits(192 + (i - 280), 8);
+  }
+  for (let i = 0; i < 32; i++) {
+    FIXED_DIST_CODES[i] = reverseBits(i, 5);
+  }
+})();
+
 /**
  * Exact Package-Merge algorithm for optimal length-limited prefix codes (Larmore & Hirschberg 1990).
  */
@@ -22,7 +50,6 @@ export function buildLengthLimitedTree(frequencies: Uint32Array | number[], maxB
   const numSymbols = frequencies.length;
   const bitLengths = new Uint8Array(numSymbols);
 
-  // Collect active symbols
   const active: LeafItem[] = [];
   for (let i = 0; i < numSymbols; i++) {
     const f = frequencies[i];
@@ -38,20 +65,16 @@ export function buildLengthLimitedTree(frequencies: Uint32Array | number[], maxB
     return bitLengths;
   }
 
-  // Sort base leaves by weight ascending
   active.sort((a, b) => a.weight - b.weight || a.symbol - b.symbol);
 
-  // If active symbols exceed 2^maxBits, we cap
   const maxPossible = 1 << maxBits;
   if (n > maxPossible) {
     throw new Error(`Cannot construct tree of depth ${maxBits} with ${n} symbols`);
   }
 
-  // Run Package-Merge stages: 0 to maxBits - 1
   let currentList: Item[] = active;
 
   for (let stage = 1; stage < maxBits; stage++) {
-    // Pair adjacent items from currentList
     const numPairs = currentList.length >>> 1;
     const packaged: PackageItem[] = new Array(numPairs);
 
@@ -70,7 +93,6 @@ export function buildLengthLimitedTree(frequencies: Uint32Array | number[], maxB
       packaged[p] = { weight: w, leaves: combined };
     }
 
-    // Merge-sort packaged with original active leaves
     const merged: Item[] = new Array(packaged.length + active.length);
     let pIdx = 0;
     let aIdx = 0;
@@ -89,7 +111,6 @@ export function buildLengthLimitedTree(frequencies: Uint32Array | number[], maxB
     currentList = merged;
   }
 
-  // At the final stage, select the 2N - 2 items with minimum weight
   const numSelect = 2 * n - 2;
   const selectCount = Math.min(numSelect, currentList.length);
 
@@ -114,9 +135,6 @@ export interface HuffmanCodes {
   reversedCodes: Uint16Array;
 }
 
-/**
- * Generate canonical Huffman codes and pre-reversed codes for bitwriter.
- */
 export function buildCanonicalCodes(lengths: Uint8Array): HuffmanCodes {
   let maxBits = 0;
   for (let i = 0; i < lengths.length; i++) {
@@ -157,9 +175,6 @@ export interface RleToken {
   extraValue: number;
 }
 
-/**
- * Encode combined code lengths of literal and distance trees using codes 0..18.
- */
 export function encodeTreeLengths(combined: Uint8Array): RleToken[] {
   const tokens: RleToken[] = [];
   const len = combined.length;
@@ -191,7 +206,6 @@ export function encodeTreeLengths(combined: Uint8Array): RleToken[] {
         }
       }
     } else {
-      // First instance must be output as literal length
       tokens.push({ code: val, extraBits: 0, extraValue: 0 });
       i++;
       run--;
@@ -213,25 +227,24 @@ export function encodeTreeLengths(combined: Uint8Array): RleToken[] {
   return tokens;
 }
 
-/**
- * Write dynamic Huffman block header to BitWriter.
- */
-export function writeDynamicHeader(
-  writer: BitWriter,
-  litTree: HuffmanCodes,
-  distTree: HuffmanCodes,
-  isFinal: boolean
-): void {
-  // BFINAL (1 bit) + BTYPE 10 (2 bits)
-  writer.writeBits((isFinal ? 1 : 0) | (2 << 1), 3);
+export interface PreparedDynamicHeader {
+  hlit: number;
+  hdist: number;
+  hclen: number;
+  clTree: HuffmanCodes;
+  rleTokens: RleToken[];
+  totalHeaderBits: number;
+}
 
-  // Find effective HLIT (at least 257)
+export function prepareDynamicHeader(
+  litTree: HuffmanCodes,
+  distTree: HuffmanCodes
+): PreparedDynamicHeader {
   let hlit = 286;
   while (hlit > 257 && litTree.lengths[hlit - 1] === 0) {
     hlit--;
   }
 
-  // Find effective HDIST (at least 1)
   let hdist = 30;
   while (hdist > 1 && distTree.lengths[hdist - 1] === 0) {
     hdist--;
@@ -243,37 +256,53 @@ export function writeDynamicHeader(
 
   const rleTokens = encodeTreeLengths(combined);
 
-  // Tally CL code frequencies
   const clFreqs = new Uint32Array(19);
   for (const tok of rleTokens) {
     clFreqs[tok.code]++;
   }
 
-  // Build 7-bit length-limited tree for code lengths
   const clLengths = buildLengthLimitedTree(clFreqs, 7);
   const clTree = buildCanonicalCodes(clLengths);
 
-  // Find HCLEN (number of code length codes - 4)
   let hclen = 19;
   while (hclen > 4 && clTree.lengths[CL_ORDER[hclen - 1]] === 0) {
     hclen--;
   }
 
-  // Write HLIT, HDIST, HCLEN
-  writer.writeBits(hlit - 257, 5);
-  writer.writeBits(hdist - 1, 5);
-  writer.writeBits(hclen - 4, 4);
-
-  // Write code length code lengths
-  for (let i = 0; i < hclen; i++) {
-    writer.writeBits(clTree.lengths[CL_ORDER[i]], 3);
+  // 3 bits block header + 5 + 5 + 4 bits (HLIT, HDIST, HCLEN) + hclen * 3
+  let totalBits = 3 + 5 + 5 + 4 + hclen * 3;
+  for (const tok of rleTokens) {
+    totalBits += clTree.lengths[tok.code] + tok.extraBits;
   }
 
-  // Write encoded tree lengths
-  for (const tok of rleTokens) {
-    writer.writeBits(clTree.reversedCodes[tok.code], clTree.lengths[tok.code]);
+  return { hlit, hdist, hclen, clTree, rleTokens, totalHeaderBits: totalBits };
+}
+
+export function writeDynamicHeader(
+  writer: BitWriter,
+  header: PreparedDynamicHeader,
+  isFinal: boolean
+): void {
+  // BFINAL (1 bit) + BTYPE 10 (2 bits)
+  writer.writeBits((isFinal ? 1 : 0) | (2 << 1), 3);
+
+  writer.writeBits(header.hlit - 257, 5);
+  writer.writeBits(header.hdist - 1, 5);
+  writer.writeBits(header.hclen - 4, 4);
+
+  for (let i = 0; i < header.hclen; i++) {
+    writer.writeBits(header.clTree.lengths[CL_ORDER[i]], 3);
+  }
+
+  for (const tok of header.rleTokens) {
+    writer.writeBits(header.clTree.reversedCodes[tok.code], header.clTree.lengths[tok.code]);
     if (tok.extraBits > 0) {
       writer.writeBits(tok.extraValue, tok.extraBits);
     }
   }
+}
+
+export function writeFixedHeader(writer: BitWriter, isFinal: boolean): void {
+  // BFINAL (1 bit) + BTYPE 01 (2 bits)
+  writer.writeBits((isFinal ? 1 : 0) | (1 << 1), 3);
 }
