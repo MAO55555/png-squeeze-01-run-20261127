@@ -1,5 +1,5 @@
 // Zopfli-style optimal parsing Deflate engine with Pareto match cache,
-// statistical feedback iterations, and recursive dynamic block splitting.
+// statistical feedback iterations, and streaming block emission with bounded memory.
 import {
   LENGTH_TO_CODE,
   LENGTH_TO_EXTRA,
@@ -20,16 +20,9 @@ import {
   FIXED_DIST_LENS,
   FIXED_DIST_CODES,
 } from './huffman.ts';
-import { computeSame, findBlockMatches } from './lz77.ts';
+import { computeSame, findBlockMatches, CAP_SHIFT } from './lz77.ts';
 import type { BlockMatches } from './lz77.ts';
 import { adler32 } from '../png.ts';
-
-export interface Token {
-  isMatch: boolean;
-  lit: number;
-  len: number;
-  dist: number;
-}
 
 export interface ZopfliOptions {
   numIterations?: number;
@@ -40,30 +33,86 @@ export interface ZopfliOptions {
   numRows?: number;
 }
 
-export function findBlockRangesFromMatches(
-  matches: BlockMatches,
+const WINDOW_SIZE = 32768;
+const WINDOW_MASK = WINDOW_SIZE - 1;
+const HASH_SIZE = 32768;
+const HASH_MASK = HASH_SIZE - 1;
+const MIN_MATCH = 3;
+const MAX_MATCH = 258;
+
+/**
+ * Fast greedy LZ77 pass to estimate block entropy and find recursive split points.
+ * Allocates ZERO match caches; memory is only 256 KB.
+ */
+export function findBlockRangesGreedy(
   data: Uint8Array,
+  same: Uint16Array,
   rowBytes: number,
   numRows: number,
-  len: number
+  len: number,
+  chunkRows = 8,
+  threshold = 400,
+  maxDepth = 4
 ): [number, number][] {
-  const chunkRows = 8;
   const numChunks = Math.ceil(numRows / chunkRows);
   const chunkLit = Array.from({ length: numChunks }, () => new Uint32Array(286));
   const chunkDist = Array.from({ length: numChunks }, () => new Uint32Array(30));
+
+  const head = new Int32Array(HASH_SIZE).fill(-1);
+  const prev = new Int32Array(WINDOW_SIZE).fill(-1);
 
   let pos = 0;
   while (pos < len) {
     const y = Math.min(numRows - 1, Math.floor(pos / rowBytes));
     const c = Math.min(numChunks - 1, Math.floor(y / chunkRows));
-    const count = matches.matchCount[pos];
-    if (count > 0) {
-      const bestIdx = (pos << 3) + count - 1;
-      const ml = matches.matchLens[bestIdx];
-      const md = matches.matchDists[bestIdx];
-      chunkLit[c][LENGTH_TO_CODE[ml]]++;
-      chunkDist[c][DIST_TO_CODE[md]]++;
-      pos += ml;
+
+    if (pos > len - MIN_MATCH) {
+      chunkLit[c][data[pos]]++;
+      pos++;
+      continue;
+    }
+
+    const h = ((data[pos] << 10) ^ (data[pos + 1] << 5) ^ data[pos + 2]) & HASH_MASK;
+    let matchPos = head[h];
+    prev[pos & WINDOW_MASK] = matchPos;
+    head[h] = pos;
+
+    const maxL = Math.min(MAX_MATCH, len - pos);
+    let bestL = 0;
+    let bestD = 0;
+    const sameRun = same[pos];
+
+    if (pos > 0 && data[pos - 1] === data[pos] && sameRun >= MIN_MATCH) {
+      bestL = Math.min(maxL, sameRun);
+      bestD = 1;
+    }
+
+    let chain = 0;
+    while (matchPos !== -1 && chain < 32 && bestL < maxL) {
+      const dist = pos - matchPos;
+      if (dist > WINDOW_SIZE || dist <= 0) break;
+      if (data[matchPos] === data[pos] && data[matchPos + bestL] === data[pos + bestL]) {
+        let l = Math.min(sameRun, same[matchPos]);
+        while (l < maxL && data[matchPos + l] === data[pos + l]) l++;
+        if (l > bestL) {
+          bestL = l;
+          bestD = dist;
+        }
+      }
+      matchPos = prev[matchPos & WINDOW_MASK];
+      chain++;
+    }
+
+    if (bestL >= MIN_MATCH) {
+      chunkLit[c][LENGTH_TO_CODE[bestL]]++;
+      chunkDist[c][DIST_TO_CODE[bestD]]++;
+      for (let f = 1; f < bestL && pos + f + 2 < len; f++) {
+        const fp = pos + f;
+        const fh = ((data[fp] << 10) ^ (data[fp + 1] << 5) ^ data[fp + 2]) & HASH_MASK;
+        prev[fp & WINDOW_MASK] = head[fh];
+        head[fh] = fp;
+      }
+      pos += bestL;
     } else {
       chunkLit[c][data[pos]]++;
       pos++;
@@ -92,11 +141,11 @@ export function findBlockRangesFromMatches(
     for (let i = 0; i < 30; i++) {
       if (dist[i] > 0) bits += dist[i] * Math.log2(dCount / dist[i]);
     }
-    return bits + 300; // dynamic block header overhead
+    return bits + 300;
   }
 
-  function findSplits(c1: number, c2: number, maxDepth: number): number[] {
-    if (maxDepth <= 0 || c2 - c1 <= 2) return [c2];
+  function findSplits(c1: number, c2: number, depth: number): number[] {
+    if (depth <= 0 || c2 - c1 <= 2) return [c2];
     const baseCost = estimateBits(c1, c2);
     let bestC = -1;
     let minCost = baseCost;
@@ -107,15 +156,15 @@ export function findBlockRangesFromMatches(
         bestC = c;
       }
     }
-    if (bestC !== -1 && baseCost - minCost > 400) {
-      const left = findSplits(c1, bestC, maxDepth - 1);
-      const right = findSplits(bestC, c2, maxDepth - 1);
+    if (bestC !== -1 && baseCost - minCost > threshold) {
+      const left = findSplits(c1, bestC, depth - 1);
+      const right = findSplits(bestC, c2, depth - 1);
       return [...left, ...right];
     }
     return [c2];
   }
 
-  const splits = [0, ...findSplits(0, numChunks, 4)];
+  const splits = [0, ...findSplits(0, numChunks, maxDepth)];
   const rows = splits.map((c) => Math.min(numRows, c * chunkRows));
   const ranges: [number, number][] = [];
   for (let i = 0; i < rows.length - 1; i++) {
@@ -124,50 +173,25 @@ export function findBlockRangesFromMatches(
   return ranges.length > 0 ? ranges : [[0, len]];
 }
 
-function greedySeedTokens(
-  data: Uint8Array,
-  blockStart: number,
-  blockEnd: number,
-  matches: BlockMatches
-): Token[] {
-  const tokens: Token[] = [];
-  let pos = blockStart;
-  const { matchCount, matchLens, matchDists } = matches;
-
-  while (pos < blockEnd) {
-    const count = matchCount[pos];
-    if (count > 0) {
-      const bestIdx = (pos << 3) + count - 1;
-      let ml = matchLens[bestIdx];
-      if (pos + ml > blockEnd) ml = blockEnd - pos;
-      if (ml >= 3) {
-        const dist = matchDists[bestIdx];
-        tokens.push({ isMatch: true, lit: 0, len: ml, dist });
-        pos += ml;
-        continue;
-      }
-    }
-    tokens.push({ isMatch: false, lit: data[pos], len: 1, dist: 0 });
-    pos++;
-  }
-
-  return tokens;
-}
-
 function optimalParseBlock(
   data: Uint8Array,
   blockStart: number,
   blockEnd: number,
   matches: BlockMatches,
   litCosts: Float32Array,
-  distCosts: Float32Array
-): Token[] {
+  distCosts: Float32Array,
+  tokenLens: Uint16Array,
+  tokenDists: Uint16Array,
+  dpCost: Float32Array,
+  dpFrom: Int32Array,
+  dpDist: Uint16Array
+): number {
   const blockSize = blockEnd - blockStart;
-  const dpCost = new Float32Array(blockSize + 1).fill(Infinity);
-  const dpFrom = new Int32Array(blockSize + 1).fill(-1);
-  const dpDist = new Uint16Array(blockSize + 1);
-
+  dpCost.fill(Infinity, 0, blockSize + 1);
+  dpFrom.fill(-1, 0, blockSize + 1);
+  dpDist.fill(0, 0, blockSize + 1);
   dpCost[0] = 0;
+
   const { matchCount, matchLens, matchDists } = matches;
 
   for (let relPos = 0; relPos < blockSize; relPos++) {
@@ -186,9 +210,9 @@ function optimalParseBlock(
     }
 
     // 2. Match transitions
-    const count = matchCount[absPos];
+    const count = matchCount[relPos];
     if (count > 0) {
-      const base = absPos << 3;
+      const base = relPos << CAP_SHIFT;
       let prevL = 2;
       for (let m = 0; m < count; m++) {
         let ml = matchLens[base + m];
@@ -199,7 +223,7 @@ function optimalParseBlock(
         const dCode = DIST_TO_CODE[md];
         const dCost = distCosts[dCode] + DIST_TO_EXTRA[md];
 
-        // Evaluate direct small sublengths up to 16
+        // 1. Direct small lengths up to 16
         const maxDirect = Math.min(16, ml);
         for (let sl = Math.max(3, prevL + 1); sl <= maxDirect; sl++) {
           const slCode = LENGTH_TO_CODE[sl];
@@ -211,10 +235,18 @@ function optimalParseBlock(
           }
         }
 
-        // For large matches, evaluate ml and near-maximum boundaries
+        // 2. Above 16: steps of 4 and near-maximum boundaries
         if (ml > 16) {
-          const minNear = Math.max(17, ml - 2);
-          for (let sl = minNear; sl <= ml; sl++) {
+          for (let sl = Math.max(17, prevL + 1); sl < ml - 2; sl += 4) {
+            const slCode = LENGTH_TO_CODE[sl];
+            const sCost = c + litCosts[slCode] + LENGTH_TO_EXTRA[sl] + dCost;
+            if (sCost < dpCost[relPos + sl]) {
+              dpCost[relPos + sl] = sCost;
+              dpFrom[relPos + sl] = relPos;
+              dpDist[relPos + sl] = md;
+            }
+          }
+          for (let sl = Math.max(17, ml - 2); sl <= ml; sl++) {
             const slCode = LENGTH_TO_CODE[sl];
             const sCost = c + litCosts[slCode] + LENGTH_TO_EXTRA[sl] + dCost;
             if (sCost < dpCost[relPos + sl]) {
@@ -230,27 +262,35 @@ function optimalParseBlock(
     }
   }
 
-  // Backtrack
-  const tokens: Token[] = [];
+  // Backtrack into tokenLens and tokenDists (reverse order)
   let curr = blockSize;
+  let count = 0;
   while (curr > 0) {
     const prev = dpFrom[curr];
     const dist = dpDist[curr];
     if (dist === 0) {
-      tokens.push({ isMatch: false, lit: data[blockStart + curr - 1], len: 1, dist: 0 });
+      tokenLens[count] = data[blockStart + curr - 1];
+      tokenDists[count] = 0;
     } else {
-      tokens.push({ isMatch: true, lit: 0, len: curr - prev, dist });
+      tokenLens[count] = curr - prev;
+      tokenDists[count] = dist;
     }
+    count++;
     curr = prev;
   }
 
-  tokens.reverse();
-  return tokens;
+  // Reverse tokens in place
+  for (let i = 0, j = count - 1; i < j; i++, j--) {
+    const tl = tokenLens[i]; tokenLens[i] = tokenLens[j]; tokenLens[j] = tl;
+    const td = tokenDists[i]; tokenDists[i] = tokenDists[j]; tokenDists[j] = td;
+  }
+
+  return count;
 }
 
 interface EncodedBlockPlan {
   isDynamic: boolean;
-  tokens: Token[];
+  tokenCount: number;
   litTree?: any;
   distTree?: any;
   dynamicHeader?: any;
@@ -261,24 +301,41 @@ function planBlock(
   blockStart: number,
   blockEnd: number,
   matches: BlockMatches,
-  numIterations: number
+  numIterations: number,
+  tokenLens: Uint16Array,
+  tokenDists: Uint16Array,
+  dpCost: Float32Array,
+  dpFrom: Int32Array,
+  dpDist: Uint16Array
 ): EncodedBlockPlan {
-  const seedTokens = greedySeedTokens(data, blockStart, blockEnd, matches);
   const seedLitFreqs = new Uint32Array(286);
   const seedDistFreqs = new Uint32Array(30);
   seedLitFreqs[256] = 1;
   let seedTotalLit = 1;
   let seedTotalDist = 0;
-  for (const tok of seedTokens) {
-    if (!tok.isMatch) {
-      seedLitFreqs[tok.lit]++;
-      seedTotalLit++;
-    } else {
-      seedLitFreqs[LENGTH_TO_CODE[tok.len]]++;
-      seedDistFreqs[DIST_TO_CODE[tok.dist]]++;
-      seedTotalLit++;
-      seedTotalDist++;
+
+  let sPos = blockStart;
+  const { matchCount, matchLens, matchDists } = matches;
+  while (sPos < blockEnd) {
+    const relPos = sPos - blockStart;
+    const count = matchCount[relPos];
+    if (count > 0) {
+      const bestIdx = (relPos << CAP_SHIFT) + count - 1;
+      let ml = matchLens[bestIdx];
+      if (sPos + ml > blockEnd) ml = blockEnd - sPos;
+      if (ml >= 3) {
+        const md = matchDists[bestIdx];
+        seedLitFreqs[LENGTH_TO_CODE[ml]]++;
+        seedDistFreqs[DIST_TO_CODE[md]]++;
+        seedTotalLit++;
+        seedTotalDist++;
+        sPos += ml;
+        continue;
+      }
     }
+    seedLitFreqs[data[sPos]]++;
+    seedTotalLit++;
+    sPos++;
   }
 
   const litCosts = new Float32Array(286);
@@ -292,27 +349,41 @@ function planBlock(
     distCosts[i] = seedDistFreqs[i] > 0 ? logTotalDist0 - Math.log2(seedDistFreqs[i]) : 15;
   }
 
-  let tokens: Token[] = [];
+  let tokenCount = 0;
   let litLengths = new Uint8Array(286);
   let distLengths = new Uint8Array(30);
+  const litFreqs = new Uint32Array(286);
+  const distFreqs = new Uint32Array(30);
 
   for (let it = 0; it < numIterations; it++) {
-    tokens = optimalParseBlock(data, blockStart, blockEnd, matches, litCosts, distCosts);
+    tokenCount = optimalParseBlock(
+      data,
+      blockStart,
+      blockEnd,
+      matches,
+      litCosts,
+      distCosts,
+      tokenLens,
+      tokenDists,
+      dpCost,
+      dpFrom,
+      dpDist
+    );
 
-    const litFreqs = new Uint32Array(286);
-    const distFreqs = new Uint32Array(30);
+    litFreqs.fill(0);
+    distFreqs.fill(0);
     litFreqs[256] = 1;
 
     let totalLit = 1;
     let totalDist = 0;
-    for (let t = 0; t < tokens.length; t++) {
-      const tok = tokens[t];
-      if (!tok.isMatch) {
-        litFreqs[tok.lit]++;
+    for (let t = 0; t < tokenCount; t++) {
+      const dist = tokenDists[t];
+      if (dist === 0) {
+        litFreqs[tokenLens[t]]++;
         totalLit++;
       } else {
-        litFreqs[LENGTH_TO_CODE[tok.len]]++;
-        distFreqs[DIST_TO_CODE[tok.dist]]++;
+        litFreqs[LENGTH_TO_CODE[tokenLens[t]]]++;
+        distFreqs[DIST_TO_CODE[dist]]++;
         totalLit++;
         totalDist++;
       }
@@ -338,18 +409,19 @@ function planBlock(
   let dynBits = dynHeader.totalHeaderBits + litTree.lengths[256];
   let fixBits = 3 + FIXED_LIT_LENS[256];
 
-  for (const tok of tokens) {
-    if (!tok.isMatch) {
-      dynBits += litTree.lengths[tok.lit];
-      fixBits += FIXED_LIT_LENS[tok.lit];
+  for (let t = 0; t < tokenCount; t++) {
+    const dist = tokenDists[t];
+    if (dist === 0) {
+      const lit = tokenLens[t];
+      dynBits += litTree.lengths[lit];
+      fixBits += FIXED_LIT_LENS[lit];
     } else {
-      const l = tok.len;
+      const l = tokenLens[t];
       const lCode = LENGTH_TO_CODE[l];
       const lExtra = LENGTH_TO_EXTRA[l];
 
-      const d = tok.dist;
-      const dCode = DIST_TO_CODE[d];
-      const dExtra = DIST_TO_EXTRA[d];
+      const dCode = DIST_TO_CODE[dist];
+      const dExtra = DIST_TO_EXTRA[dist];
 
       dynBits += litTree.lengths[lCode] + lExtra + distTree.lengths[dCode] + dExtra;
       fixBits += FIXED_LIT_LENS[lCode] + lExtra + FIXED_DIST_LENS[dCode] + dExtra;
@@ -357,11 +429,11 @@ function planBlock(
   }
 
   if (fixBits < dynBits) {
-    return { isDynamic: false, tokens };
+    return { isDynamic: false, tokenCount };
   } else {
     return {
       isDynamic: true,
-      tokens,
+      tokenCount,
       litTree,
       distTree,
       dynamicHeader: dynHeader,
@@ -369,50 +441,59 @@ function planBlock(
   }
 }
 
-function emitBlock(writer: BitWriter, plan: EncodedBlockPlan, isFinal: boolean): void {
+function emitBlock(
+  writer: BitWriter,
+  plan: EncodedBlockPlan,
+  tokenLens: Uint16Array,
+  tokenDists: Uint16Array,
+  isFinal: boolean
+): void {
+  const count = plan.tokenCount;
   if (plan.isDynamic) {
     writeDynamicHeader(writer, plan.dynamicHeader, isFinal);
     const litTree = plan.litTree;
     const distTree = plan.distTree;
 
-    for (const tok of plan.tokens) {
-      if (!tok.isMatch) {
-        writer.writeBits(litTree.reversedCodes[tok.lit], litTree.lengths[tok.lit]);
+    for (let t = 0; t < count; t++) {
+      const dist = tokenDists[t];
+      if (dist === 0) {
+        const lit = tokenLens[t];
+        writer.writeBits(litTree.reversedCodes[lit], litTree.lengths[lit]);
       } else {
-        const l = tok.len;
+        const l = tokenLens[t];
         const lCode = LENGTH_TO_CODE[l];
         writer.writeBits(litTree.reversedCodes[lCode], litTree.lengths[lCode]);
         if (LENGTH_TO_EXTRA[l] > 0) {
           writer.writeBits(l - LENGTH_TO_BASE[l], LENGTH_TO_EXTRA[l]);
         }
 
-        const d = tok.dist;
-        const dCode = DIST_TO_CODE[d];
+        const dCode = DIST_TO_CODE[dist];
         writer.writeBits(distTree.reversedCodes[dCode], distTree.lengths[dCode]);
-        if (DIST_TO_EXTRA[d] > 0) {
-          writer.writeBits(d - DIST_TO_BASE[d], DIST_TO_EXTRA[d]);
+        if (DIST_TO_EXTRA[dist] > 0) {
+          writer.writeBits(dist - DIST_TO_BASE[dist], DIST_TO_EXTRA[dist]);
         }
       }
     }
     writer.writeBits(litTree.reversedCodes[256], litTree.lengths[256]);
   } else {
     writeFixedHeader(writer, isFinal);
-    for (const tok of plan.tokens) {
-      if (!tok.isMatch) {
-        writer.writeBits(FIXED_LIT_CODES[tok.lit], FIXED_LIT_LENS[tok.lit]);
+    for (let t = 0; t < count; t++) {
+      const dist = tokenDists[t];
+      if (dist === 0) {
+        const lit = tokenLens[t];
+        writer.writeBits(FIXED_LIT_CODES[lit], FIXED_LIT_LENS[lit]);
       } else {
-        const l = tok.len;
+        const l = tokenLens[t];
         const lCode = LENGTH_TO_CODE[l];
         writer.writeBits(FIXED_LIT_CODES[lCode], FIXED_LIT_LENS[lCode]);
         if (LENGTH_TO_EXTRA[l] > 0) {
           writer.writeBits(l - LENGTH_TO_BASE[l], LENGTH_TO_EXTRA[l]);
         }
 
-        const d = tok.dist;
-        const dCode = DIST_TO_CODE[d];
+        const dCode = DIST_TO_CODE[dist];
         writer.writeBits(FIXED_DIST_CODES[dCode], FIXED_DIST_LENS[dCode]);
-        if (DIST_TO_EXTRA[d] > 0) {
-          writer.writeBits(d - DIST_TO_BASE[d], DIST_TO_EXTRA[d]);
+        if (DIST_TO_EXTRA[dist] > 0) {
+          writer.writeBits(dist - DIST_TO_BASE[dist], DIST_TO_EXTRA[dist]);
         }
       }
     }
@@ -433,14 +514,11 @@ export function deflateZopfli(data: Uint8Array, options: ZopfliOptions = {}): Ui
   }
 
   const same = computeSame(data);
-  const head = new Int32Array(32768).fill(-1);
-  const prev = new Int32Array(32768).fill(-1);
-  const matches = findBlockMatches(data, 0, len, head, prev, same, maxChain);
 
   let blockRanges: [number, number][] = options.blockRanges ?? [];
   if (blockRanges.length === 0) {
     if (splitBlocks && options.rowBytes && options.numRows) {
-      blockRanges = findBlockRangesFromMatches(matches, data, options.rowBytes, options.numRows, len);
+      blockRanges = findBlockRangesGreedy(data, same, options.rowBytes, options.numRows, len);
     } else if (splitBlocks && len >= 131072) {
       const mid = (len >>> 1) & ~0x7ff;
       blockRanges.push([0, mid]);
@@ -450,20 +528,47 @@ export function deflateZopfli(data: Uint8Array, options: ZopfliOptions = {}): Ui
     }
   }
 
-  const plans: EncodedBlockPlan[] = [];
+  let maxBlockSize = 0;
   for (let b = 0; b < blockRanges.length; b++) {
-    const [bStart, bEnd] = blockRanges[b];
-    plans.push(planBlock(data, bStart, bEnd, matches, numIterations));
+    const sz = blockRanges[b][1] - blockRanges[b][0];
+    if (sz > maxBlockSize) maxBlockSize = sz;
   }
+
+  // Preallocate reusable scratch arrays once for all blocks (bounded to maxBlockSize)
+  const dpCost = new Float32Array(maxBlockSize + 1);
+  const dpFrom = new Int32Array(maxBlockSize + 1);
+  const dpDist = new Uint16Array(maxBlockSize + 1);
+  const tokenLens = new Uint16Array(maxBlockSize);
+  const tokenDists = new Uint16Array(maxBlockSize);
+
+  const head = new Int32Array(HASH_SIZE).fill(-1);
+  const prev = new Int32Array(WINDOW_SIZE).fill(-1);
 
   const writer = new BitWriter(Math.max(65536, len >>> 1));
   writer.buf[0] = 0x78;
   writer.buf[1] = 0xda;
   writer.pos = 2;
 
-  for (let b = 0; b < plans.length; b++) {
-    const isFinal = b === plans.length - 1;
-    emitBlock(writer, plans[b], isFinal);
+  // Stream each block sequentially: compute matches, plan, emit, and discard block matches immediately
+  for (let b = 0; b < blockRanges.length; b++) {
+    const [bStart, bEnd] = blockRanges[b];
+    const isFinal = b === blockRanges.length - 1;
+
+    // Matches computed strictly for current block while sliding window head/prev updates continuously
+    const matches = findBlockMatches(data, bStart, bEnd, head, prev, same, maxChain);
+    const plan = planBlock(
+      data,
+      bStart,
+      bEnd,
+      matches,
+      numIterations,
+      tokenLens,
+      tokenDists,
+      dpCost,
+      dpFrom,
+      dpDist
+    );
+    emitBlock(writer, plan, tokenLens, tokenDists, isFinal);
   }
 
   writer.flushByte();
@@ -479,5 +584,5 @@ export function deflateZopfli(data: Uint8Array, options: ZopfliOptions = {}): Ui
   view.setUint32(pos, checksum);
   writer.pos += 4;
 
-  return writer.finish();
+  return writer.buf.subarray(0, writer.pos);
 }

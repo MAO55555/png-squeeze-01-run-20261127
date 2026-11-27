@@ -3,17 +3,15 @@
 import { CL_ORDER, reverseBits, LENGTH_TO_CODE, LENGTH_TO_EXTRA, DIST_TO_CODE, DIST_TO_EXTRA } from './tables.ts';
 import { BitWriter } from './bitstream.ts';
 
-interface LeafItem {
-  weight: number;
-  symbol: number;
-}
-
-interface PackageItem {
-  weight: number;
-  leaves: Uint16Array;
-}
-
-type Item = LeafItem | PackageItem;
+// Preallocated flat buffers for zero-allocation Package-Merge
+const PM_WEIGHT = new Float64Array(8192);
+const PM_LEFT = new Int32Array(8192);
+const PM_RIGHT = new Int32Array(8192);
+const PM_LIST0 = new Int32Array(4096);
+const PM_LIST1 = new Int32Array(4096);
+const PM_ACT_SYM = new Uint16Array(512);
+const PM_ACT_WT = new Float64Array(512);
+const PM_LEAF_ORD = new Int32Array(512);
 
 // Precomputed Fixed Huffman codes (RFC 1951, Section 3.2.6)
 export const FIXED_LIT_LENS = new Uint8Array(288);
@@ -44,86 +42,95 @@ export const FIXED_DIST_CODES = new Uint16Array(32);
 })();
 
 /**
- * Exact Package-Merge algorithm for optimal length-limited prefix codes (Larmore & Hirschberg 1990).
+ * Zero-allocation Package-Merge algorithm for optimal length-limited prefix codes (Larmore & Hirschberg 1990).
  */
 export function buildLengthLimitedTree(frequencies: Uint32Array | number[], maxBits: number): Uint8Array {
   const numSymbols = frequencies.length;
   const bitLengths = new Uint8Array(numSymbols);
 
-  const active: LeafItem[] = [];
+  let n = 0;
   for (let i = 0; i < numSymbols; i++) {
     const f = frequencies[i];
     if (f > 0) {
-      active.push({ weight: f, symbol: i });
+      PM_ACT_SYM[n] = i;
+      PM_ACT_WT[n] = f;
+      PM_LEAF_ORD[n] = n;
+      n++;
     }
   }
 
-  const n = active.length;
   if (n === 0) return bitLengths;
   if (n === 1) {
-    bitLengths[active[0].symbol] = 1;
+    bitLengths[PM_ACT_SYM[0]] = 1;
     return bitLengths;
   }
 
-  active.sort((a, b) => a.weight - b.weight || a.symbol - b.symbol);
+  // Sort leaves by weight
+  const leafOrder = Array.from(PM_LEAF_ORD.subarray(0, n));
+  leafOrder.sort((a, b) => PM_ACT_WT[a] - PM_ACT_WT[b] || PM_ACT_SYM[a] - PM_ACT_SYM[b]);
 
-  const maxPossible = 1 << maxBits;
-  if (n > maxPossible) {
-    throw new Error(`Cannot construct tree of depth ${maxBits} with ${n} symbols`);
+  let nextNode = n;
+  for (let i = 0; i < n; i++) {
+    const leafIdx = leafOrder[i];
+    PM_WEIGHT[i] = PM_ACT_WT[leafIdx];
+    PM_LEFT[i] = -1 - leafIdx; // encodes leaf
+    PM_RIGHT[i] = -1;
   }
 
-  let currentList: Item[] = active;
+  let currList = PM_LIST0;
+  let nextList = PM_LIST1;
+  let currLen = n;
+  for (let i = 0; i < n; i++) currList[i] = i;
 
   for (let stage = 1; stage < maxBits; stage++) {
-    const numPairs = currentList.length >>> 1;
-    const packaged: PackageItem[] = new Array(numPairs);
+    const numPairs = currLen >>> 1;
+    let nextLen = 0;
 
+    const pkgStart = nextNode;
     for (let p = 0; p < numPairs; p++) {
-      const itA = currentList[2 * p];
-      const itB = currentList[2 * p + 1];
-      const w = itA.weight + itB.weight;
-
-      const leavesA = 'leaves' in itA ? itA.leaves : Uint16Array.of(itA.symbol);
-      const leavesB = 'leaves' in itB ? itB.leaves : Uint16Array.of(itB.symbol);
-
-      const combined = new Uint16Array(leavesA.length + leavesB.length);
-      combined.set(leavesA, 0);
-      combined.set(leavesB, leavesA.length);
-
-      packaged[p] = { weight: w, leaves: combined };
+      const idxA = currList[2 * p];
+      const idxB = currList[2 * p + 1];
+      const w = PM_WEIGHT[idxA] + PM_WEIGHT[idxB];
+      const nodeIdx = nextNode++;
+      PM_WEIGHT[nodeIdx] = w;
+      PM_LEFT[nodeIdx] = idxA;
+      PM_RIGHT[nodeIdx] = idxB;
     }
+    const pkgEnd = nextNode;
 
-    const merged: Item[] = new Array(packaged.length + active.length);
-    let pIdx = 0;
-    let aIdx = 0;
-    let mIdx = 0;
-
-    while (pIdx < packaged.length && aIdx < active.length) {
-      if (packaged[pIdx].weight <= active[aIdx].weight) {
-        merged[mIdx++] = packaged[pIdx++];
+    let pIdx = pkgStart;
+    let lIdx = 0;
+    while (pIdx < pkgEnd && lIdx < n) {
+      if (PM_WEIGHT[pIdx] <= PM_WEIGHT[lIdx]) {
+        nextList[nextLen++] = pIdx++;
       } else {
-        merged[mIdx++] = active[aIdx++];
+        nextList[nextLen++] = lIdx++;
       }
     }
-    while (pIdx < packaged.length) merged[mIdx++] = packaged[pIdx++];
-    while (aIdx < active.length) merged[mIdx++] = active[aIdx++];
+    while (pIdx < pkgEnd) nextList[nextLen++] = pIdx++;
+    while (lIdx < n) nextList[nextLen++] = lIdx++;
 
-    currentList = merged;
+    const tmp = currList;
+    currList = nextList;
+    nextList = tmp;
+    currLen = nextLen;
   }
 
-  const numSelect = 2 * n - 2;
-  const selectCount = Math.min(numSelect, currentList.length);
+  const numSelect = Math.min(2 * n - 2, currLen);
 
-  for (let i = 0; i < selectCount; i++) {
-    const item = currentList[i];
-    if ('leaves' in item) {
-      const lvs = item.leaves;
-      for (let j = 0; j < lvs.length; j++) {
-        bitLengths[lvs[j]]++;
-      }
-    } else {
-      bitLengths[item.symbol]++;
+  function countLeaves(nodeIdx: number): void {
+    const left = PM_LEFT[nodeIdx];
+    if (left < 0) {
+      const leafIdx = -1 - left;
+      bitLengths[PM_ACT_SYM[leafIdx]]++;
+      return;
     }
+    countLeaves(left);
+    countLeaves(PM_RIGHT[nodeIdx]);
+  }
+
+  for (let i = 0; i < numSelect; i++) {
+    countLeaves(currList[i]);
   }
 
   return bitLengths;

@@ -111,24 +111,28 @@ export function screenTop(
   const topN = options.topN ?? 2;
   const forms = generateForms(rgba, width, height, enableBrute);
 
+  // Single reusable scratch buffer for all filtering trials across forms and filters
+  const maxRawSize = height * (width * 4 + 1);
+  const trialBuffer = new Uint8Array(maxRawSize);
+
   const results: ScreenedResult[] = [];
 
   for (const form of forms) {
     const rawSize = height * (width * form.bpp + 1);
     const overhead = chunkOverhead(form);
+    const targetSlice = trialBuffer.subarray(0, rawSize);
 
     for (const choice of form.filters) {
-      const targetBuffer = new Uint8Array(rawSize);
-      const filtered = filterRaster(form.samples, width, height, form.bpp, choice, targetBuffer);
+      filterRaster(form.samples, width, height, form.bpp, choice, targetSlice);
 
-      let zlibStream = deflateSync(filtered, {
+      let zlibStream = deflateSync(targetSlice, {
         level: zlibLevel,
         memLevel: 9,
         strategy: constants.Z_DEFAULT_STRATEGY,
       });
 
       if (form.colourType !== 3) {
-        const filteredDeflate = deflateSync(filtered, {
+        const filteredDeflate = deflateSync(targetSlice, {
           level: zlibLevel,
           memLevel: 9,
           strategy: constants.Z_FILTERED,
@@ -139,18 +143,30 @@ export function screenTop(
       }
 
       const totalBytes = overhead + 12 + zlibStream.length;
-      results.push({
-        form,
-        choice,
-        filteredData: filtered,
-        zlibStream: new Uint8Array(zlibStream.buffer, zlibStream.byteOffset, zlibStream.byteLength),
-        totalFileBytes: totalBytes,
-      });
+
+      // Only retain buffers if this trial beats the worst candidate in topN
+      if (results.length < topN || totalBytes < results[results.length - 1].totalFileBytes) {
+        const entry: ScreenedResult = {
+          form,
+          choice,
+          filteredData: new Uint8Array(targetSlice),
+          zlibStream: new Uint8Array(zlibStream.buffer, zlibStream.byteOffset, zlibStream.byteLength),
+          totalFileBytes: totalBytes,
+        };
+
+        let insertIdx = 0;
+        while (insertIdx < results.length && results[insertIdx].totalFileBytes <= totalBytes) {
+          insertIdx++;
+        }
+        results.splice(insertIdx, 0, entry);
+        if (results.length > topN) {
+          results.pop(); // discard the loser
+        }
+      }
     }
   }
 
-  results.sort((a, b) => a.totalFileBytes - b.totalFileBytes);
-  return results.slice(0, topN);
+  return results;
 }
 
 export function screenBest(

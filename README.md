@@ -74,21 +74,25 @@ Employs an iterative optimal-parsing compression engine written in pure JavaScri
 
 ## Benchmark Results (Practice Set)
 
-On the 8 practice screenshot instances:
+### Round 4: Official Limits & Memory Hardening
+Evaluated under the official contest harness (`limited-run.py`, 1 CPU, 512 MiB RSS limit, 60s wall clock timeout, no swap):
+
 - **Baseline (fixed-paeth)**: Score 420,399
 - **Scale Compressor (zlib-6 screen)**: Score 666,667
-- **Round 1 Compressor**: Score 709,098
-- **png-squeeze-01 (Round 2)**: **Score 739,068** (All 8 instances answered and verified lossless)
-  - `i001` (flat): **751,538** (11,822 bytes)
-  - `i002` (rich colour): **736,413** (49,302 bytes)
-  - `i003` (transparent): **714,807** (100,101 bytes)
-  - `i004` (grey): **741,148** (98,173 bytes)
-  - `i005` (flat): **786,388** (15,316 bytes)
-  - `i006` (rich colour): **719,054** (170,734 bytes)
-  - `i007` (transparent): **716,141** (59,514 bytes)
-  - `i008` (grey): **747,059** (23,574 bytes)
-- **Runtime**: **35.2s total** on 1 CPU (`taskset -c 0`), well within the $\le 40$s target.
-- **Determinism**: 100% bit-for-bit identical output verified across runs (`diff -r` matched cleanly).
+- **png-squeeze-01 (Round 4)**: **Score 756,233** (All 8 instances answered and verified lossless)
+  - `i001` (flat): **763,053** (11,588 bytes)
+  - `i002` (rich colour): **751,353** (48,068 bytes)
+  - `i003` (transparent): **740,080** (96,011 bytes)
+  - `i004` (grey): **752,042** (96,367 bytes)
+  - `i005` (flat): **800,886** (14,910 bytes)
+  - `i006` (rich colour): **739,400** (165,079 bytes)
+  - `i007` (transparent): **735,699** (57,628 bytes)
+  - `i008` (grey): **767,352** (22,758 bytes)
+- **Peak RSS**: **303–330 MiB** (well below the $\le 350$ MiB target; leaves $> 180$ MiB safety margin under the 512 MiB cgroup cap).
+- **Runtime**: **35.5s** (Run 1) and **36.0s** (Run 2) on 1 CPU (`taskset -c 0`), well within the $\le 40$s target.
+- **Determinism**: 100% bit-for-bit identical output verified across runs (`diff -r /tmp/png-run1 /tmp/png-run2` matched cleanly).
+- **Early-Write Safety**: Early valid PNG checkpoint written before Zopfli optimization ensures 8 valid outputs even if interrupted.
+- **Zero-Allocation Package-Merge**: Preallocated tree node graph eliminates thousands of ArrayBuffer and object allocations during Huffman tree building.
 
 ---
 

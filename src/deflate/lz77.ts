@@ -22,10 +22,13 @@ export function computeSame(data: Uint8Array): Uint16Array {
   return same;
 }
 
+export const CAP_SHIFT = 3; // 8 matches per pos for maximum DP path optimization
+export const MATCH_CAP = 1 << CAP_SHIFT;
+
 export interface BlockMatches {
   matchCount: Uint8Array;
-  matchLens: Uint16Array;  // (relPos << 3) + matchIdx
-  matchDists: Uint16Array; // (relPos << 3) + matchIdx
+  matchLens: Uint16Array;  // (relPos << CAP_SHIFT) + matchIdx
+  matchDists: Uint16Array; // (relPos << CAP_SHIFT) + matchIdx
 }
 
 export function findBlockMatches(
@@ -39,12 +42,12 @@ export function findBlockMatches(
 ): BlockMatches {
   const blockSize = blockEnd - blockStart;
   const matchCount = new Uint8Array(blockSize);
-  const matchLens = new Uint16Array(blockSize << 3);
-  const matchDists = new Uint16Array(blockSize << 3);
+  const matchLens = new Uint16Array(blockSize << CAP_SHIFT);
+  const matchDists = new Uint16Array(blockSize << CAP_SHIFT);
 
   for (let pos = blockStart; pos < blockEnd; pos++) {
     const relPos = pos - blockStart;
-    if (pos > blockEnd - MIN_MATCH) continue;
+    if (pos > data.length - MIN_MATCH) continue;
 
     const h = ((data[pos] << 10) ^ (data[pos + 1] << 5) ^ data[pos + 2]) & HASH_MASK;
     let matchPos = head[h];
@@ -52,7 +55,7 @@ export function findBlockMatches(
     head[h] = pos;
 
     const maxL = Math.min(MAX_MATCH, blockEnd - pos);
-    const base = relPos << 3;
+    const base = relPos << CAP_SHIFT;
 
     let bestLen = 0;
     let count = 0;
@@ -89,13 +92,13 @@ export function findBlockMatches(
           }
 
           if (l > bestLen) {
-            if (count < 8) {
+            if (count < MATCH_CAP) {
               matchLens[base + count] = l;
               matchDists[base + count] = dist;
               count++;
             } else {
-              matchLens[base + 7] = l;
-              matchDists[base + 7] = dist;
+              matchLens[base + MATCH_CAP - 1] = l;
+              matchDists[base + MATCH_CAP - 1] = dist;
             }
             bestLen = l;
             if (l === MAX_MATCH) break;

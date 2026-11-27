@@ -22,8 +22,8 @@ function processInstance(id: string): void {
 
   const { width, height, rgba } = decoded;
 
-  // 1. Screen candidates across forms and filters
-  const candidates = screenTop(rgba, width, height, { enableBrute: true, zlibLevel: 9, topN: 3 });
+  // 1. Screen candidates across forms and filters at standard scale level
+  const candidates = screenTop(rgba, width, height, { enableBrute: true, zlibLevel: 6, topN: 3 });
   
   // When 'pairs' is ranked #1 (e.g. i006), brute force filter yields superior LZ77 repetitions
   let target = candidates[0];
@@ -36,11 +36,22 @@ function processInstance(id: string): void {
   let bestForm = target.form;
   let bestFileBytes = chunkOverhead(target.form) + 12 + target.zlibStream.length;
 
+  // Write early valid screened PNG as a safe checkpoint
+  const earlyPng = createPng(
+    width,
+    height,
+    bestForm.colourType,
+    bestIdat,
+    bestForm.plte,
+    bestForm.trns
+  );
+  writeFileSync(outPath, earlyPng);
+
   const ct = target.form.colourType;
   const choice = target.choice;
 
   let maxChain = 256;
-  let numIterations = 2;
+  let numIterations = 3;
 
   if (ct === 3) {
     // Palette screenshots (i001, i005): compact 1-byte raster, deep chains
@@ -49,15 +60,15 @@ function processInstance(id: string): void {
   } else if (ct === 0) {
     // Greyscale screenshots (i004, i008)
     maxChain = 512;
-    numIterations = choice === 'brute' ? 3 : 2;
+    numIterations = choice === 'brute' ? 4 : 3;
   } else if (ct === 2) {
     // RGB screenshots (i002, i006)
     maxChain = 256;
-    numIterations = choice === 'brute' ? 4 : 2;
+    numIterations = choice === 'brute' ? 5 : 2;
   } else if (ct === 6) {
     // RGBA screenshots (i003, i007)
     maxChain = 256;
-    numIterations = choice === 'brute' ? 4 : 2;
+    numIterations = choice === 'brute' ? 5 : 2;
   }
 
   // Primary Zopfli pass with dynamic block splitting
