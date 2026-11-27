@@ -1,8 +1,12 @@
 # png-squeeze-01 — Lossless Screenshot PNG Compressor
 
+[![make.fun · png-squeeze-01-run-20261127](https://make.fun/badge/png-squeeze-01-run-20261127.svg)](https://make.fun/bounty/png-squeeze-01-run-20261127?utm_source=github&utm_medium=readme&utm_campaign=png-squeeze-01-run-20261127)
+[![rank](https://make.fun/badge/png-squeeze-01-run-20261127/MAO55555/png-squeeze-01-run-20261127/rank.svg)](https://make.fun/bounty/png-squeeze-01-run-20261127/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=png-squeeze-01-run-20261127)
+[![reward](https://make.fun/badge/png-squeeze-01-run-20261127/MAO55555/png-squeeze-01-run-20261127/reward.svg)](https://make.fun/bounty/png-squeeze-01-run-20261127?utm_source=github&utm_medium=readme&utm_campaign=png-squeeze-01-run-20261127)
+
 A high-density, deterministic lossless PNG compressor optimized for screenshots under strict time and resource constraints (1 CPU, 512 MB RAM, Node 22 native execution with zero third-party dependencies).
 
-Designed and built for the `make.fun` bounty `png-squeeze-01-run-20261127`.
+Designed and built for the make.fun bounty [`png-squeeze-01-run-20261127`](https://make.fun/bounty/png-squeeze-01-run-20261127) (Squeeze screenshots into the smallest PNG, 27 November 2026).
 
 ---
 
@@ -32,7 +36,7 @@ Employs an iterative optimal-parsing compression engine written in pure JavaScri
 - **Shortest-Path Dynamic Programming**: Forward DP over the LZ77 match graph evaluating Pareto-optimal matches, direct small sublengths (3..16), near-maximum boundaries, and literals.
 - **Statistical Cost Feedback Loop**: Starts with greedy-pass token frequency statistics and iteratively refines literal, length, and distance symbol costs based on exact frequency distributions of previous parse tokens.
 - **Length-Limited Huffman Codes**: Implements the exact $O(L \cdot N)$ **Package-Merge algorithm** (Larmore & Hirschberg) to generate optimal prefix trees with depths capped at 15 bits for literals/distances and 7 bits for code lengths.
-- **Block Splitting & Dynamic vs Fixed Huffman**: Supports 2-block Deflate splitting for structured screenshot regions and evaluates Dynamic vs Fixed Huffman encoding per block to minimize header overhead.
+- **Block Splitting & Dynamic vs Fixed Huffman**: Splits the Deflate stream into multiple blocks at row-chunk boundaries (8-row chunks, split points chosen from symbol statistics of a shared LZ77 match store), each block re-parsed optimally, and evaluates Dynamic vs Fixed Huffman encoding per block to minimize header overhead.
 - **Dynamic Tree Headers**: Optimal RLE compression of code length sequences using codes 16, 17, and 18.
 - **Safe Fallback**: Compares custom Zopfli bitstream against Node's zlib-9; always selects whichever stream is smaller.
 
