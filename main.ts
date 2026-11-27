@@ -58,17 +58,27 @@ function processInstance(id: string): void {
     maxChain = 512;
     numIterations = 3;
   } else if (ct === 0) {
-    // Greyscale screenshots (i004, i008)
+    // Greyscale screenshots (i004, i008): 1-byte raster, deep chains
     maxChain = 512;
     numIterations = choice === 'brute' ? 4 : 3;
   } else if (ct === 2) {
     // RGB screenshots (i002, i006)
-    maxChain = 256;
-    numIterations = choice === 'brute' ? 5 : 2;
+    if (choice === 'brute') {
+      maxChain = 256;
+      numIterations = 5;
+    } else {
+      maxChain = 256;
+      numIterations = 3;
+    }
   } else if (ct === 6) {
     // RGBA screenshots (i003, i007)
-    maxChain = 256;
-    numIterations = choice === 'brute' ? 5 : 2;
+    if (choice === 'brute') {
+      maxChain = 256;
+      numIterations = 4;
+    } else {
+      maxChain = 256;
+      numIterations = 3;
+    }
   }
 
   // Primary Zopfli pass with dynamic block splitting

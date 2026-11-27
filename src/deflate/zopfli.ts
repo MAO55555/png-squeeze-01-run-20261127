@@ -50,9 +50,9 @@ export function findBlockRangesGreedy(
   rowBytes: number,
   numRows: number,
   len: number,
-  chunkRows = 8,
-  threshold = 400,
-  maxDepth = 4
+  chunkRows = 4,
+  threshold = 200,
+  maxDepth = 5
 ): [number, number][] {
   const numChunks = Math.ceil(numRows / chunkRows);
   const chunkLit = Array.from({ length: numChunks }, () => new Uint32Array(286));
@@ -350,8 +350,6 @@ function planBlock(
   }
 
   let tokenCount = 0;
-  let litLengths = new Uint8Array(286);
-  let distLengths = new Uint8Array(30);
   const litFreqs = new Uint32Array(286);
   const distFreqs = new Uint32Array(30);
 
@@ -389,9 +387,6 @@ function planBlock(
       }
     }
 
-    litLengths = buildLengthLimitedTree(litFreqs, 15);
-    distLengths = buildLengthLimitedTree(distFreqs, 15);
-
     const logTotalLit = Math.log2(totalLit);
     const logTotalDist = totalDist > 0 ? Math.log2(totalDist) : 0;
     for (let i = 0; i < 286; i++) {
@@ -402,6 +397,8 @@ function planBlock(
     }
   }
 
+  const litLengths = buildLengthLimitedTree(litFreqs, 15);
+  const distLengths = buildLengthLimitedTree(distFreqs, 15);
   const litTree = buildCanonicalCodes(litLengths);
   const distTree = buildCanonicalCodes(distLengths);
   const dynHeader = prepareDynamicHeader(litTree, distTree);

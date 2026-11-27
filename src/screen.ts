@@ -125,22 +125,11 @@ export function screenTop(
     for (const choice of form.filters) {
       filterRaster(form.samples, width, height, form.bpp, choice, targetSlice);
 
-      let zlibStream = deflateSync(targetSlice, {
+      const zlibStream = deflateSync(targetSlice, {
         level: zlibLevel,
         memLevel: 9,
         strategy: constants.Z_DEFAULT_STRATEGY,
       });
-
-      if (form.colourType !== 3) {
-        const filteredDeflate = deflateSync(targetSlice, {
-          level: zlibLevel,
-          memLevel: 9,
-          strategy: constants.Z_FILTERED,
-        });
-        if (filteredDeflate.length < zlibStream.length) {
-          zlibStream = filteredDeflate;
-        }
-      }
 
       const totalBytes = overhead + 12 + zlibStream.length;
 
