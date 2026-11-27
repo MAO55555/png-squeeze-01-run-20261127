@@ -1,0 +1,306 @@
+# png-squeeze-01 Architecture and Implementation Plan
+
+## 1. Overview & Objective
+
+The objective of this project is to build an optimal lossless PNG compressor for 1280x720 screenshots under the strict constraints of the make.fun bounty `png-squeeze-01-run-20261127`:
+- **Format**: Bit depth 8 only, non-interlaced, colour types 0, 2, 3, 4, or 6; chunk types strictly restricted to `IHDR`, `PLTE` (type 3 only), `tRNS`, `IDAT`, `IEND`.
+- **Lossless guarantee**: Exact RGBA match for every pixel, including fully transparent pixels (alpha = 0).
+- **Execution limits**: 1 CPU, 512 MB RAM, maximum 60 seconds total wall clock for all 8 instances (target <= 40 seconds total on reference machine).
+- **Determinism**: 100% deterministic bit-identical output across repeated runs. **Zero clock reads** (`Date.now`, `performance.now`, `process.hrtime` forbidden for budgeting).
+- **Scoring**: $S = 1000 \times \frac{\text{floor} - \text{bytes}}{\text{floor} - \text{target}}$ where $\text{floor} = 2 \times \text{scale\_bytes}$ and $\text{target} = \text{scale\_bytes} / 2$. Scale matches ~666.7 points; house reference achieves ~760–790 points. Our target is >= 780 points within the 40s budget.
+
+---
+
+## 2. System Architecture & Module Structure
+
+The project will be organized cleanly in modular TypeScript/JavaScript files directly runnable with `node main.ts` under Node 22 (using erasable syntax only; standard ES modules):
+
+```
+.
+├── main.ts             # Orchestrator & CLI entry point (/input -> /output)
+├── src/
+│   ├── types.ts        # Common interfaces, constants, and options
+│   ├── png.ts          # Verified PNG reader/writer, CRC32, Adler32, chunks
+│   ├── color.ts        # Colour-type detection, palette reduction & ordering
+│   ├── filter.ts       # PNG row filters (0-4), minsum, pairs, incremental brute-force
+│   ├── deflate/
+│   │   ├── huffman.ts  # Package-merge length-limited Huffman, RLE tree encoder
+│   │   ├── lz77.ts     # Rolling hash, chained hash-table match finder
+│   │   ├── zopfli.ts   # Dynamic programming optimal parser, iterative cost loop
+│   │   └── bitstream.ts# Bitwriter and zlib stream framing
+│   ├── screen.ts       # Candidate generation, fast zlib-9 pre-screening
+│   └── verify.ts       # Self-decoding validator & safe fallback selector
+├── PLAN.md             # This design document
+└── README.md           # User documentation and technical overview
+```
+
+### Data Pipeline
+```mermaid
+flowchart TD
+    Input[Input PNG 1280x720] --> Decode[Decode & Verify Source Pixels]
+    Decode --> ColorAnalysis[Colour & Transparency Analysis]
+    ColorAnalysis --> Candidates[Generate Candidate Forms: Type 0, 2, 3, 4, 6]
+    Candidates --> PaletteOrdering[Palette Ordering Strategies: Count, Lum, Occurrence, Adjacency]
+    PaletteOrdering --> FilterSearch[Filter Search: None, Fixed 1-4, Min-Sum, Pairs, Brute-Force]
+    FilterSearch --> PreScreen[Pre-screen Candidates with Fast Zlib-9]
+    PreScreen --> TopCandidate[Top Candidate Raw Filtered Stream]
+    TopCandidate --> ZopfliDeflate[Custom Zopfli-Style Optimal Deflate]
+    ZopfliDeflate --> FallbackCheck{Zopfli smaller than Zlib-9?}
+    FallbackCheck -- Yes --> KeepZopfli[Select Zopfli IDAT]
+    FallbackCheck -- No --> KeepZlib[Select Zlib-9 IDAT]
+    KeepZopfli --> Assembly[Assemble PNG: IHDR, PLTE, tRNS, IDAT, IEND]
+    KeepZlib --> Assembly
+    Assembly --> SelfVerify[Self-Decode & Pixel-by-Pixel Verification]
+    SelfVerify -- Match --> WriteOutput[Write Output /output/id/image.png]
+    SelfVerify -- Mismatch --> SafetyFallback[Emergency Fallback to Stored/Scale PNG]
+    SafetyFallback --> WriteOutput
+```
+
+---
+
+## 3. Colour-Type Reduction & Palette Ordering
+
+Screenshots often feature substantial areas of flat colour, UI elements, or greyscale text. Correct colour-type reduction drastically cuts the uncompressed raw bytes prior to deflation.
+
+### 3.1 Colour Types Handled
+1. **Palette (Type 3)**:
+   - Condition: Distinct RGBA values $\le 256$.
+   - Bit depth: 8 bits/pixel (1 byte/sample instead of 3 or 4).
+   - `tRNS`: Only for entries that are not fully opaque ($\text{alpha} < 255$).
+   - Layout optimization: Put non-opaque entries at the start of `PLTE` sorted by alpha, then opaque entries; trim trailing 255s so `tRNS` chunk is as short as possible.
+2. **Greyscale (Type 0)**:
+   - Condition: $R == G == B$ for all pixels and all pixels are opaque (or transparent key applies).
+   - 1 byte/sample.
+3. **Greyscale + Alpha (Type 4)**:
+   - Condition: $R == G == B$ for all pixels with varying alpha channel (not single keyable).
+   - 2 bytes/sample.
+4. **Truecolour (Type 2)**:
+   - Condition: All pixels opaque ($A == 255$) or transparent key applies, but not all grey.
+   - 3 bytes/sample.
+5. **Transparent Colour Key (tRNS for Type 0 and 2)**:
+   - Condition: Exactly one transparent RGBA colour exists with $A == 0$, all other pixels are fully opaque ($A == 255$), and no opaque pixel shares that exact RGB value.
+   - Saves an entire channel (eliminates alpha channel).
+6. **Truecolour + Alpha (Type 6)**:
+   - Fallback when alpha is non-binary or transparent pixels share colours with opaque pixels.
+   - 4 bytes/sample.
+
+### 3.2 Palette Ordering Candidates
+For Type 3 images, the assignment of palette indices to colours directly impacts adjacent pixel differences and LZ77 match lengths:
+1. **Frequency Order**: Colours sorted descending by pixel count (puts most common indices near 0).
+2. **Luminance Order**: Colours sorted by perceived luminance $299 R + 587 G + 114 B$ (smooths index gradients).
+3. **First Occurrence Order**: Ordered in the order they appear when scanning row-by-row.
+4. **Adjacency / Graph Chaining Order**:
+   - Construct an adjacency matrix of horizontal and vertical neighboring pixels.
+   - Greedily chain colors with high co-occurrence into adjacent palette indices so that spatial transitions result in small index differences (enhancing filter 1/Sub and filter 2/Up efficiency).
+
+---
+
+## 4. Filter Selection & Fast Screening
+
+PNG filter choice transforms raw raster rows into highly compressible byte streams with low entropy and repeated sequences.
+
+### 4.1 Filter Types Evaluated
+- **Filter 0 (None)**: $x$
+- **Filter 1 (Sub)**: $x - \text{left}$
+- **Filter 2 (Up)**: $x - \text{above}$
+- **Filter 3 (Average)**: $x - \lfloor(\text{left} + \text{above}) / 2\rfloor$
+- **Filter 4 (Paeth)**: $x - \text{Paeth}(\text{left}, \text{above}, \text{upper\_left})$
+
+### 4.2 Row Selection Strategies
+1. **Uniform Filters**: Entire image filtered using a single filter (0, 1, 2, 3, or 4).
+2. **Minimum Sum of Absolute Differences (Min-Sum / PNG Spec 12.8)**:
+   - For each row, pick filter $t \in [0, 4]$ minimizing $\sum | \text{signed}(b) |$.
+   - Extremely fast $O(N)$ heuristic.
+3. **Fewest Distinct Byte Pairs (Pairs)**:
+   - For each row, pick filter minimizing the count of distinct 2-byte consecutive tuples.
+   - Highly correlated with LZ77 repetition.
+4. **Greedy Incremental Deflate Cost (Brute-Force Contextual)**:
+   - Maintain a sliding window context (e.g. 32 KiB) of previously filtered rows.
+   - For candidate filter $t \in [0, 4]$, evaluate deflation size with `deflateSync` using `dictionary: previous_window`.
+   - Select filter with minimal incremental compressed size.
+
+### 4.3 Multi-Strategy Screening
+To balance compression quality and execution speed:
+1. For Palette images: test Filter 0 with all palette orderings, plus Min-Sum and Pairs with Luminance order.
+2. For Channels (Grey, RGB, RGBA): test Filters 0, 1, 2, 4, Min-Sum, Pairs, and Incremental Brute-Force.
+3. Screen each candidate using `zlib.deflateSync` with:
+   - Level 9, `memLevel: 9`, `strategy: Z_DEFAULT_STRATEGY`
+   - Test `Z_FILTERED` and `Z_RLE` on top candidates.
+4. Keep the top 1–2 filtered candidate streams for final custom Zopfli deflation.
+
+---
+
+## 5. Zopfli-Style Optimal-Parsing Deflate Design
+
+The standard zlib compressor uses a greedy or lazy match evaluation. Zopfli achieves 3–8% higher density by finding the shortest path through the LZ77 match graph with a cost function derived from actual Huffman bit lengths.
+
+### 5.1 Architecture & Pipeline
+```
+Raw Filtered Bytes
+       │
+       ▼
+┌────────────────────────┐
+│ LZ77 Match Cache       │ Hash chains (32KB window, 3..258 len), record top matches
+└──────────┬─────────────┘
+           │
+           ▼
+┌────────────────────────┐
+│ Dynamic Cost Modeling  │ Iterative refinement: cost[lit/len/dist] = -log2(p)
+└──────────┬─────────────┘
+           │
+           ▼
+┌────────────────────────┐
+│ Shortest Path DAG      │ Forward DP: dist[pos + len] = min(dist[pos] + cost)
+└──────────┬─────────────┘
+           │
+           ▼
+┌────────────────────────┐
+│ Token Sequence Output  │ Literals and (Length, Distance) symbols
+└──────────┬─────────────┘
+           │
+           ▼
+┌────────────────────────┐
+│ Package-Merge Huffman  │ Exact length-limited Huffman code lengths (<= 15 bits)
+└──────────┬─────────────┘
+           │
+           ▼
+┌────────────────────────┐
+│ Tree RLE & Bit Packing │ Optimal codes 16/17/18 for HLIT/HDIST, emit bitstream
+└──────────┬─────────────┘
+           │
+           ▼
+Output Zlib Stream (0x78 0xDA + Dynamic Deflate + Adler32)
+```
+
+### 5.2 Key Algorithms and Data Structures
+1. **LZ77 Rolling Hash and Chains**:
+   - Hash window: $2^{15} = 32768$ bytes.
+   - Hash table: $2^{15}$ buckets, chaining previous occurrences via `prev[pos % 32768]`.
+   - Max chain depth: budget-limited (e.g. 64–128 steps) to guarantee bounded deterministic execution.
+   - Match lengths: 3 to 258 bytes.
+
+2. **Optimal Parsing (Shortest Path DP)**:
+   - Array `cost[0..N]`, initialized to $\infty$, `cost[0] = 0`.
+   - Array `prev_pos[0..N]` and `prev_token[0..N]` to trace back the optimal path.
+   - For position `i` from $0$ to $N - 1$:
+     - Literals: `new_cost = cost[i] + lit_cost(data[i])`. If `new_cost < cost[i + 1]`, update `cost[i + 1]`.
+     - Matches: For each match $(L, D)$ starting at $i$:
+       `match_cost = cost[i] + len_cost(L) + dist_cost(D)`.
+       If `match_cost < cost[i + L]`, update `cost[i + L]`.
+
+3. **Iterative Statistical Cost Feedback**:
+   - **Iteration 0**: Seed costs with fixed Huffman code lengths or pre-computed screenshot empirical frequency statistics.
+   - Find shortest path $\to$ extract LZ77 tokens $\to$ tally symbol frequencies (literals 0-255, length codes 257-285, distance codes 0-29).
+   - Compute bit lengths $b = -\log_2(P)$ using package-merge length-limited code lengths ($\le 15$ bits).
+   - **Iteration 1 .. K**: Update symbol costs to actual bit lengths + extra bits. Re-run shortest path.
+   - Convergence is typically reached in 2–4 iterations, saving hundreds to thousands of bytes over standard zlib.
+
+4. **Length-Limited Huffman Codes (Package-Merge Algorithm)**:
+   - Deflate requires literal/length tree depth $\le 15$ bits, distance tree depth $\le 15$ bits, and code-length tree depth $\le 7$ bits.
+   - Implement the exact **Package-Merge algorithm** ($O(L \cdot N)$ where $L = 15, N \le 286$), which is optimal and faster than tree-pruning heuristics.
+   - Generate canonical Huffman codes from bit lengths.
+
+5. **Optimal Dynamic Block Header Encoding**:
+   - Combine literal/length bit lengths and distance bit lengths into a unified sequence.
+   - Compress code lengths with Deflate RLE symbols:
+     - 16: Repeat previous length 3–6 times (2 extra bits).
+     - 17: Repeat 0 for 3–10 times (3 extra bits).
+     - 18: Repeat 0 for 11–138 times (7 extra bits).
+   - Use dynamic programming to choose the minimal-bit combination of symbols 16, 17, and 18.
+   - Build 7-bit length-limited Huffman tree for the 19 code-length codes.
+   - Test both Dynamic Huffman block and Fixed Huffman block; choose the smaller bit count.
+
+6. **Zlib Framing & Adler-32**:
+   - Header: `0x78 0xDA` (Deflate, 32K window, maximum compression).
+   - IDAT Payload: Bitstream terminated with `BFINAL = 1`, padded to byte boundary with zero bits.
+   - Trailer: 4-byte big-endian Adler-32 of uncompressed filtered data.
+
+---
+
+## 6. Deterministic Budgeting & Timing Strategy
+
+### 6.1 Constraints
+- **Hardware**: 1 CPU core, 512 MB RAM.
+- **Time Limit**: 60s hard ceiling across all 8 images. Target: $\le 40$ seconds total.
+- **Rule Requirement**: Zero clock reads (`Date.now`, `performance.now`, `process.hrtime` are prohibited).
+- **Determinism**: Identical byte output across runs.
+
+### 6.2 Deterministic Allocation Model
+Execution time is strictly bounded by deterministic parameters:
+1. **Per-Image Sizing**:
+   - Palette images (i001, i005): $\approx 922$ KB uncompressed. Fast to process.
+   - Grey images (i004, i008): $\approx 922$ KB uncompressed. Fast to process.
+   - Rich RGB images (i002, i006): $\approx 2.76$ MB uncompressed. Moderate.
+   - Alpha RGBA images (i003, i007): $\approx 3.69$ MB uncompressed. Heaviest.
+2. **Hash Chain Depth & Iteration Budgets**:
+   - Total time available: $\sim 40$ seconds / 8 images $\approx 4.5$ seconds per image on average.
+   - Palette/Grey images ($< 1$ MB):
+     - Screen candidates: Filter 0, Min-Sum, Pairs, Brute-Force (fast row check).
+     - Zopfli iterations: 3 iterations.
+     - Max hash chain depth: 128.
+     - Expected time: $\approx 2.0 - 3.0$ seconds each.
+   - Rich/Alpha images ($2.7 - 3.7$ MB):
+     - Fast screening with zlib-9.
+     - Zopfli iterations: 2 iterations on top candidate.
+     - Max hash chain depth: 64.
+     - Expected time: $\approx 5.0 - 6.5$ seconds each.
+3. **Total Estimated Time**:
+   - $4 \times 2.5\text{s} + 4 \times 6.0\text{s} \approx 34$ seconds, comfortably below 40 seconds.
+
+---
+
+## 7. Verification, Safety & Fallback Hierarchy
+
+A single byte error or CRC mismatch drops the score to 0 or disqualifies the instance. We enforce a zero-defect guarantee via strict verification and tiered fallbacks:
+
+```
+                  Compress Candidate
+                          │
+                          ▼
+            Decode with Verified Decoder
+                          │
+                          ▼
+             Compare Pixels with Source
+                          │
+         ┌────────────────┴────────────────┐
+         │                                 │
+     All Match                         Difference
+         │                                 │
+         ▼                                 ▼
+   Compare Size vs Zlib-9            Fallback Level 1:
+   Keep Smaller of Two               Scale / Zlib-9 Output
+         │                                 │
+         ▼                                 ▼
+  Write Final PNG                  Verify Fallback Output
+                                           │
+                                           ▼
+                                   Write Safe Output
+```
+
+1. **Decoder Consistency**: The self-verification uses the contest's verified `decodePng` decoder.
+2. **Byte-Exact Comparison**: Verifies $R, G, B, A$ across every pixel ($1280 \times 720 \times 4 = 3,686,400$ bytes).
+3. **Chunk Validation**: Checks `IHDR`, `PLTE`, `tRNS`, `IDAT`, `IEND` chunk structure, lengths, and CRCs.
+4. **Fallback Levels**:
+   - *Level 1 (Size Check)*: If custom Zopfli produces larger output than `zlib.deflateSync(level 9)`, emit the zlib-9 IDAT.
+   - *Level 2 (Corruption Check)*: If custom Deflate fails verification, instantly fall back to zlib-9 compressed data.
+   - *Level 3 (Emergency Fallback)*: If all else fails, fall back to stored/unfiltered PNG.
+   - Result: Never output a corrupted, non-decodable, or lossy file under any circumstances.
+
+---
+
+## 8. Ordered Implementation Milestones
+
+| Milestone | Deliverable | Key Actions | Target Practice Score |
+|---|---|---|---|
+| **M1: Baseline Codec & Harness** | Verified PNG reader, writer, CRC32, Adler32, roundtrip test | Set up modular layout, implement safe PNG encoder & self-test against practice images | ~666,700 (matching scale) |
+| **M2: Colour & Palette Optimization** | Colour reduction (types 0, 2, 3, 4, 6), tRNS trim, palette sortings | Implement frequency, luminance, occurrence, and adjacency chaining; screen with zlib-9 | ~720,000 |
+| **M3: Filter Search & Strategy Screening** | Row filters (0-4), min-sum, pairs, incremental brute-force | Multi-filter screening, zlib strategy tests (`Z_DEFAULT`, `Z_FILTERED`, `Z_RLE`) | ~750,000 |
+| **M4: Custom LZ77 & Huffman Engine** | Bitwriter, package-merge tree, dynamic block encoding | Build fast pure-JS bitstream, canonical Huffman codes, optimal RLE headers | Working Deflate stream |
+| **M5: Zopfli Optimal Parsing & Feedback** | Shortest path DP, statistical iteration loops, budget tuning | Implement graph search, cost model convergence, parameter tuning | ~780,000+ |
+| **M6: Verification, Determinism & Polish** | Full practice evaluation, timing check, double-run bit check | Ensure total runtime $\le 40$ s, 100% deterministic, complete README.md | >= 780,000 in < 40s |
+
+---
+
+## 9. Conclusion
+
+This plan addresses all specifications and constraints: standard JS/TS on Node 22, no external dependencies, zero clock reads, full lossless verification, aggressive colour/filter screening, and a dedicated Zopfli-style optimal deflate engine calibrated for maximum score within the strict time budget.
