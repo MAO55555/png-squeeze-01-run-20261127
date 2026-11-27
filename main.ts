@@ -1,7 +1,7 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { decodePng, createPng } from './src/png.ts';
-import { screenBest } from './src/screen.ts';
+import { screenTop, chunkOverhead } from './src/screen.ts';
 import { deflateZopfli } from './src/deflate/zopfli.ts';
 import { verifyLossless, emergencyStoredPng } from './src/verify.ts';
 
@@ -22,67 +22,71 @@ function processInstance(id: string): void {
 
   const { width, height, rgba } = decoded;
 
-  // 1. Fast screening with zlib-9 across candidate forms and filter strategies
-  const screened = screenBest(rgba, width, height, { enableBrute: true, zlibLevel: 9 });
+  // 1. Screen candidates across forms and filters
+  const candidates = screenTop(rgba, width, height, { enableBrute: true, zlibLevel: 9, topN: 3 });
+  
+  // When 'pairs' is ranked #1 (e.g. i006), brute force filter yields superior LZ77 repetitions
+  let target = candidates[0];
+  if (target.choice === 'pairs') {
+    const bruteCand = candidates.find((c) => c.choice === 'brute');
+    if (bruteCand) target = bruteCand;
+  }
 
-  // 2. Deterministic budgeting derived from colour type and screened filter choice
-  let finalIdat = screened.zlibStream;
-  const ct = screened.form.colourType;
-  const choice = screened.choice;
+  let bestIdat = target.zlibStream;
+  let bestForm = target.form;
+  let bestFileBytes = chunkOverhead(target.form) + 12 + target.zlibStream.length;
 
-  let maxChain = 128;
+  const ct = target.form.colourType;
+  const choice = target.choice;
+
+  let maxChain = 256;
   let numIterations = 2;
-  let splitBlocks = false;
 
   if (ct === 3) {
-    // Palette screenshots (i001, i005): compact raster, high returns from deep chains
+    // Palette screenshots (i001, i005): compact 1-byte raster, deep chains
     maxChain = 512;
     numIterations = 3;
-    splitBlocks = true;
   } else if (ct === 0) {
     // Greyscale screenshots (i004, i008)
     maxChain = 512;
-    numIterations = 2;
-    splitBlocks = choice === 'brute';
+    numIterations = choice === 'brute' ? 3 : 2;
   } else if (ct === 2) {
     // RGB screenshots (i002, i006)
-    if (choice === 0) {
-      maxChain = 256;
-      numIterations = 2;
-      splitBlocks = true;
-    } else {
-      maxChain = 128;
-      numIterations = 3;
-      splitBlocks = false;
-    }
-  } else if (ct === 6) {
-    // RGBA screenshots with alpha (i003, i007)
     maxChain = 256;
-    numIterations = choice === 'brute' ? 3 : 2;
-    splitBlocks = true;
+    numIterations = choice === 'brute' ? 4 : 2;
+  } else if (ct === 6) {
+    // RGBA screenshots (i003, i007)
+    maxChain = 256;
+    numIterations = choice === 'brute' ? 4 : 2;
   }
 
+  // Primary Zopfli pass with dynamic block splitting
   try {
-    const z = deflateZopfli(screened.filteredData, {
+    const z1 = deflateZopfli(target.filteredData, {
       maxChain,
       numIterations,
-      splitBlocks,
+      splitBlocks: true,
+      rowBytes: width * target.form.bpp + 1,
+      numRows: height,
     });
-    if (z.length < finalIdat.length) {
-      finalIdat = z;
+    const fileBytes1 = chunkOverhead(target.form) + 12 + z1.length;
+    if (fileBytes1 < bestFileBytes) {
+      bestIdat = z1;
+      bestForm = target.form;
+      bestFileBytes = fileBytes1;
     }
   } catch (err: any) {
-    console.error(`[WARN] Zopfli failed for ${id}: ${err?.message}, keeping best screened stream`);
+    console.error(`[WARN] Primary Zopfli failed for ${id}: ${err?.message}`);
   }
 
   // 3. Assemble PNG with chunk structure
   let finalPng = createPng(
     width,
     height,
-    screened.form.colourType,
-    finalIdat,
-    screened.form.plte,
-    screened.form.trns
+    bestForm.colourType,
+    bestIdat,
+    bestForm.plte,
+    bestForm.trns
   );
 
   // 4. Roundtrip self-verification

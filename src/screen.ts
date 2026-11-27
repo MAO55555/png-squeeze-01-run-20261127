@@ -93,44 +93,40 @@ export function generateForms(rgba: Uint8Array, width: number, height: number, e
   return forms;
 }
 
-function chunkOverhead(form: FormCandidate): number {
+export function chunkOverhead(form: FormCandidate): number {
   let h = 8 + (12 + 13) + (12 + 0); // Sig + IHDR + IEND
   if (form.plte) h += 12 + form.plte.length;
   if (form.trns) h += 12 + form.trns.length;
   return h;
 }
 
-export function screenBest(
+export function screenTop(
   rgba: Uint8Array,
   width: number,
   height: number,
-  options: { enableBrute?: boolean; zlibLevel?: number } = {}
-): ScreenedResult {
+  options: { enableBrute?: boolean; zlibLevel?: number; topN?: number } = {}
+): ScreenedResult[] {
   const enableBrute = options.enableBrute ?? true;
   const zlibLevel = options.zlibLevel ?? 9;
+  const topN = options.topN ?? 2;
   const forms = generateForms(rgba, width, height, enableBrute);
 
-  let best: ScreenedResult | null = null;
-  let spareBuffer: Uint8Array | null = null;
+  const results: ScreenedResult[] = [];
 
   for (const form of forms) {
     const rawSize = height * (width * form.bpp + 1);
     const overhead = chunkOverhead(form);
 
     for (const choice of form.filters) {
-      const targetBuffer = spareBuffer && spareBuffer.length === rawSize ? spareBuffer : new Uint8Array(rawSize);
-      spareBuffer = null;
-
+      const targetBuffer = new Uint8Array(rawSize);
       const filtered = filterRaster(form.samples, width, height, form.bpp, choice, targetBuffer);
 
-      // Fast screening with zlib
       let zlibStream = deflateSync(filtered, {
         level: zlibLevel,
         memLevel: 9,
         strategy: constants.Z_DEFAULT_STRATEGY,
       });
 
-      // Also check Z_FILTERED for channels
       if (form.colourType !== 3) {
         const filteredDeflate = deflateSync(filtered, {
           level: zlibLevel,
@@ -142,21 +138,26 @@ export function screenBest(
         }
       }
 
-      const totalBytes = overhead + 12 + zlibStream.length; // + 12 for IDAT header/crc
-      if (best === null || totalBytes < best.totalFileBytes) {
-        if (best !== null) spareBuffer = best.filteredData;
-        best = {
-          form,
-          choice,
-          filteredData: new Uint8Array(filtered),
-          zlibStream: new Uint8Array(zlibStream.buffer, zlibStream.byteOffset, zlibStream.byteLength),
-          totalFileBytes: totalBytes,
-        };
-      } else {
-        spareBuffer = filtered;
-      }
+      const totalBytes = overhead + 12 + zlibStream.length;
+      results.push({
+        form,
+        choice,
+        filteredData: filtered,
+        zlibStream: new Uint8Array(zlibStream.buffer, zlibStream.byteOffset, zlibStream.byteLength),
+        totalFileBytes: totalBytes,
+      });
     }
   }
 
-  return best!;
+  results.sort((a, b) => a.totalFileBytes - b.totalFileBytes);
+  return results.slice(0, topN);
+}
+
+export function screenBest(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  options: { enableBrute?: boolean; zlibLevel?: number } = {}
+): ScreenedResult {
+  return screenTop(rgba, width, height, { ...options, topN: 1 })[0];
 }
