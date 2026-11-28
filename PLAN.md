@@ -377,6 +377,34 @@ In Round 6, an algorithmic jump was implemented focusing on execution throughput
 
 ---
 
-## 12. Conclusion
+## 12. Round 7 Enhancements (In-JS Assembled WebAssembly Inner Kernel & Deep Iterations)
+
+In Round 7, the core bottleneck of the Zopfli-style Deflate engine—the inner dynamic programming forward pass and backtrack loop in `optimalParseBlock`—was accelerated using runtime-assembled WebAssembly:
+
+1. **Pure In-JS WebAssembly Binary Assembler (`src/deflate/wasm.ts`)**:
+   - Zero precompiled `.wasm` binaries shipped; zero base64/hex blobs.
+   - Programmatically encodes the standard binary format (magic `\0asm`, types, memory import, exports, opcodes) using a readable binary emitter.
+   - Validated at runtime via `WebAssembly.validate()` and instantiated with `new WebAssembly.Instance(module, { env: { memory } })`.
+   - **Guaranteed Fallback**: If WebAssembly instantiation throws or is unavailable, `useWasm` defaults to `false`, executing the pure JS kernel without interruption.
+2. **Accelerated DP Forward Pass & Backtrack**:
+   - WebAssembly linear memory loads/stores with fixed base offsets, native 32-bit float comparisons (`f32.lt`), and hardware branch prediction execute at raw CPU machine speed with zero typed-array bounds checks.
+   - Benchmarked at **4.75 ms / 100 KB block** in WASM vs **12.35 ms** in pure JS (a 2.6x speedup).
+3. **Zero-Copy Shared Linear Memory Architecture**:
+   - LZ77 match finder (`findBlockMatches`) directly writes into contiguous typed-array views backed by `wasmMemory.buffer`.
+   - DP forward pass and backtrack loop operate on the same linear memory buffer.
+   - Token emission reads directly from WASM token buffers to build Huffman trees, eliminating typed-array allocation churn during iteration loops.
+4. **Reinvestment into Deep Iterations**:
+   - The ~7–8 seconds saved by WebAssembly was reinvested into 15 full statistical feedback iterations on heavy instances (`i003`, `i004`, `i006`), dropping 1,149 bytes on `i003` alone.
+5. **Memory Bounding & Capped Block Splitting**:
+   - Block splitting capped to 1,000,000 bytes, bounding WASM memory requirements to ~48 MiB and dropping peak RSS from 372 MiB down to **257.0–272.9 MiB** (comfortably under the 350 MiB target).
+6. **Round 7 Verification on Limited Harness**:
+   - Peak RSS: **257.0–272.9 MiB** (well below 350 MiB limit, >239 MiB safety margin under 512 MiB cgroup).
+   - Wall time: **34.07s–35.27s** on 1 CPU (well below 40s target, >24s safety margin under 60s timeout).
+   - Practice score: **764,377** (up from 762,710; all 8 instances lossless verified).
+   - Determinism: 100% bit-for-bit identical across runs verified via `diff -rq /tmp/png-run-t7-a /tmp/png-run-t7-b`.
+
+---
+
+## 13. Conclusion
 
 This architecture satisfies all specifications and constraints: standard JS/TS on Node 22/24, no external dependencies, zero clock reads, full lossless verification, aggressive colour/filter screening, bounded memory footprint under strict no-swap limits, and a dedicated Zopfli-style optimal deflate engine calibrated for maximum score within the strict time and memory budget.

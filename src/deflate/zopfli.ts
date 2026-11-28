@@ -22,6 +22,15 @@ import {
 } from './huffman.ts';
 import { computeSame, findBlockMatches, CAP_SHIFT } from './lz77.ts';
 import type { BlockMatches } from './lz77.ts';
+import {
+  initWasm,
+  isWasmAvailable,
+  getWasmBlockViews,
+  getWasmTables,
+  ensureWasmMemoryForBlock,
+  runOptimalParseWasm,
+} from './wasm.ts';
+import type { WasmBlockViews } from './wasm.ts';
 import { adler32 } from '../png.ts';
 
 export interface ZopfliOptions {
@@ -166,9 +175,26 @@ export function findBlockRangesGreedy(
 
   const splits = [0, ...findSplits(0, numChunks, maxDepth)];
   const rows = splits.map((c) => Math.min(numRows, c * chunkRows));
-  const ranges: [number, number][] = [];
+  const rawRanges: [number, number][] = [];
   for (let i = 0; i < rows.length - 1; i++) {
-    ranges.push([rows[i] * rowBytes, rows[i + 1] * rowBytes]);
+    rawRanges.push([rows[i] * rowBytes, rows[i + 1] * rowBytes]);
+  }
+  const maxBlockBytes = 1000000;
+  const ranges: [number, number][] = [];
+  for (const [s, e] of (rawRanges.length > 0 ? rawRanges : [[0, len]] as [number, number][])) {
+    const sz = e - s;
+    if (sz > maxBlockBytes) {
+      const numSub = Math.ceil(sz / maxBlockBytes);
+      const rowsPerSub = Math.ceil((sz / rowBytes) / numSub);
+      let cur = s;
+      for (let i = 0; i < numSub; i++) {
+        const next = Math.min(e, cur + rowsPerSub * rowBytes);
+        if (next > cur) ranges.push([cur, next]);
+        cur = next;
+      }
+    } else {
+      ranges.push([s, e]);
+    }
   }
   return ranges.length > 0 ? ranges : [[0, len]];
 }
@@ -305,8 +331,20 @@ function planBlock(
   dpFrom: Int32Array,
   dpDist: Uint16Array,
   lenCost: Float32Array,
-  dCostTable: Float32Array
+  dCostTable: Float32Array,
+  wasmViews?: WasmBlockViews | null
 ): EncodedBlockPlan {
+  const blockSize = blockEnd - blockStart;
+  const useWasm = wasmViews !== null && wasmViews !== undefined && isWasmAvailable();
+  if (useWasm) {
+    wasmViews.data.set(data.subarray(blockStart, blockEnd));
+    if (matches.matchCount !== wasmViews.matchCount) {
+      wasmViews.matchCount.set(matches.matchCount);
+      wasmViews.matchLens.set(matches.matchLens);
+      wasmViews.matchDists.set(matches.matchDists);
+    }
+  }
+
   const seedLitFreqs = new Uint32Array(286);
   const seedDistFreqs = new Uint32Array(30);
   seedLitFreqs[256] = 1;
@@ -360,20 +398,28 @@ function planBlock(
       dCostTable[d] = distCosts[DIST_TO_CODE[d]] + DIST_TO_EXTRA[d];
     }
 
-    tokenCount = optimalParseBlock(
-      data,
-      blockStart,
-      blockEnd,
-      matches,
-      litCosts,
-      lenCost,
-      dCostTable,
-      tokenLens,
-      tokenDists,
-      dpCost,
-      dpFrom,
-      dpDist
-    );
+    if (useWasm) {
+      const wasmTables = getWasmTables();
+      wasmTables.litCosts.set(litCosts);
+      wasmTables.lenCost.set(lenCost);
+      wasmTables.dCostTable.set(dCostTable);
+      tokenCount = runOptimalParseWasm(blockSize, 4);
+    } else {
+      tokenCount = optimalParseBlock(
+        data,
+        blockStart,
+        blockEnd,
+        matches,
+        litCosts,
+        lenCost,
+        dCostTable,
+        tokenLens,
+        tokenDists,
+        dpCost,
+        dpFrom,
+        dpDist
+      );
+    }
 
     litFreqs.fill(0);
     distFreqs.fill(0);
@@ -381,13 +427,15 @@ function planBlock(
 
     let totalLit = 1;
     let totalDist = 0;
+    const curTokenLens = useWasm ? wasmViews.tokenLens : tokenLens;
+    const curTokenDists = useWasm ? wasmViews.tokenDists : tokenDists;
     for (let t = 0; t < tokenCount; t++) {
-      const dist = tokenDists[t];
+      const dist = curTokenDists[t];
       if (dist === 0) {
-        litFreqs[tokenLens[t]]++;
+        litFreqs[curTokenLens[t]]++;
         totalLit++;
       } else {
-        litFreqs[LENGTH_TO_CODE[tokenLens[t]]]++;
+        litFreqs[LENGTH_TO_CODE[curTokenLens[t]]]++;
         distFreqs[DIST_TO_CODE[dist]]++;
         totalLit++;
         totalDist++;
@@ -404,6 +452,9 @@ function planBlock(
     }
   }
 
+  const finalTokenLens = useWasm ? wasmViews.tokenLens : tokenLens;
+  const finalTokenDists = useWasm ? wasmViews.tokenDists : tokenDists;
+
   const litLengths = buildLengthLimitedTree(litFreqs, 15);
   const distLengths = buildLengthLimitedTree(distFreqs, 15);
   const litTree = buildCanonicalCodes(litLengths);
@@ -414,13 +465,13 @@ function planBlock(
   let fixBits = 3 + FIXED_LIT_LENS[256];
 
   for (let t = 0; t < tokenCount; t++) {
-    const dist = tokenDists[t];
+    const dist = finalTokenDists[t];
     if (dist === 0) {
-      const lit = tokenLens[t];
+      const lit = finalTokenLens[t];
       dynBits += litTree.lengths[lit];
       fixBits += FIXED_LIT_LENS[lit];
     } else {
-      const l = tokenLens[t];
+      const l = finalTokenLens[t];
       const lCode = LENGTH_TO_CODE[l];
       const lExtra = LENGTH_TO_EXTRA[l];
 
@@ -538,12 +589,15 @@ export function deflateZopfli(data: Uint8Array, options: ZopfliOptions = {}): Ui
     if (sz > maxBlockSize) maxBlockSize = sz;
   }
 
-  // Preallocate reusable scratch arrays once for all blocks (bounded to maxBlockSize)
-  const dpCost = new Float32Array(maxBlockSize + 1);
-  const dpFrom = new Int32Array(maxBlockSize + 1);
-  const dpDist = new Uint16Array(maxBlockSize + 1);
-  const tokenLens = new Uint16Array(maxBlockSize);
-  const tokenDists = new Uint16Array(maxBlockSize);
+  initWasm();
+  const useWasmGlobal = isWasmAvailable();
+
+  // Preallocate reusable scratch arrays only if WASM is not active
+  const dpCost = useWasmGlobal ? new Float32Array(0) : new Float32Array(maxBlockSize + 1);
+  const dpFrom = useWasmGlobal ? new Int32Array(0) : new Int32Array(maxBlockSize + 1);
+  const dpDist = useWasmGlobal ? new Uint16Array(0) : new Uint16Array(maxBlockSize + 1);
+  const tokenLens = useWasmGlobal ? new Uint16Array(0) : new Uint16Array(maxBlockSize);
+  const tokenDists = useWasmGlobal ? new Uint16Array(0) : new Uint16Array(maxBlockSize);
   const lenCost = new Float32Array(259);
   const dCostTable = new Float32Array(32769);
 
@@ -558,10 +612,22 @@ export function deflateZopfli(data: Uint8Array, options: ZopfliOptions = {}): Ui
   // Stream each block sequentially: compute matches, plan, emit, and discard block matches immediately
   for (let b = 0; b < blockRanges.length; b++) {
     const [bStart, bEnd] = blockRanges[b];
+    const bSize = bEnd - bStart;
     const isFinal = b === blockRanges.length - 1;
 
-    // Matches computed strictly for current block while sliding window head/prev updates continuously
-    const matches = findBlockMatches(data, bStart, bEnd, head, prev, same, maxChain);
+    let wasmViews: WasmBlockViews | null = null;
+    let matches: BlockMatches;
+    if (isWasmAvailable() && ensureWasmMemoryForBlock(bSize)) {
+      wasmViews = getWasmBlockViews(bSize);
+      matches = findBlockMatches(data, bStart, bEnd, head, prev, same, maxChain, {
+        matchCount: wasmViews.matchCount,
+        matchLens: wasmViews.matchLens,
+        matchDists: wasmViews.matchDists,
+      });
+    } else {
+      matches = findBlockMatches(data, bStart, bEnd, head, prev, same, maxChain);
+    }
+
     const plan = planBlock(
       data,
       bStart,
@@ -574,9 +640,12 @@ export function deflateZopfli(data: Uint8Array, options: ZopfliOptions = {}): Ui
       dpFrom,
       dpDist,
       lenCost,
-      dCostTable
+      dCostTable,
+      wasmViews
     );
-    emitBlock(writer, plan, tokenLens, tokenDists, isFinal);
+    const finalTokenLens = wasmViews ? wasmViews.tokenLens : tokenLens;
+    const finalTokenDists = wasmViews ? wasmViews.tokenDists : tokenDists;
+    emitBlock(writer, plan, finalTokenLens, finalTokenDists, isFinal);
   }
 
   writer.flushByte();

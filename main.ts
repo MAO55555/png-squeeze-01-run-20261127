@@ -57,33 +57,33 @@ function processInstance(id: string): void {
   if (ct === 3) {
     // Palette screenshots (i001, i005): compact 1-byte raster, deep chains
     maxChain = 512;
-    numIterations = 5;
+    numIterations = 8;
   } else if (ct === 0) {
     // Greyscale screenshots (i004, i008): 1-byte raster, deep chains
     if (choice === 'brute') {
       maxChain = 512;
-      numIterations = 10;
+      numIterations = 14;
     } else {
       maxChain = 512;
-      numIterations = 5;
+      numIterations = 8;
     }
   } else if (ct === 2) {
     // RGB screenshots (i002, i006)
     if (choice === 'brute') {
       maxChain = 256;
-      numIterations = 13;
+      numIterations = 14;
     } else {
-      maxChain = 256;
-      numIterations = 4;
+      maxChain = 384;
+      numIterations = 7;
     }
   } else if (ct === 6) {
     // RGBA screenshots (i003, i007)
     if (choice === 'brute') {
-      maxChain = 256;
-      numIterations = 12;
+      maxChain = 384;
+      numIterations = 15;
     } else {
-      maxChain = 128;
-      numIterations = 2;
+      maxChain = 256;
+      numIterations = 6;
     }
   }
 

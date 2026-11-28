@@ -74,30 +74,32 @@ Employs an iterative optimal-parsing compression engine written in pure JavaScri
 
 ## Benchmark Results (Practice Set)
 
-### Round 6: High-Speed DP Kernel, Deep Iterations, and Level-7 Adaptive Filtering
+### Round 7: In-JS Assembled WebAssembly Inner Kernel & Deep Iteration Quality
 Evaluated under the official contest harness (`limited-run.py`, 1 CPU, 512 MiB RSS limit, 60s wall clock timeout, no swap):
 
 - **Baseline (fixed-paeth)**: Score 420,399
 - **Scale Compressor (zlib-6 screen)**: Score 666,667
 - **png-squeeze-01 (Round 5)**: Score 757,414 (35.0s, 305 MiB RSS)
-- **png-squeeze-01 (Round 6)**: **Score 762,710** (All 8 instances answered and verified lossless)
-  - `i001` (flat): **768,269** (11,482 bytes, down 35 B)
-  - `i002` (rich colour): **754,222** (47,831 bytes, down 25 B)
-  - `i003` (transparent): **748,458** (94,655 bytes, down 1,195 B)
-  - `i004` (grey): **755,353** (95,818 bytes, down 392 B)
-  - `i005` (flat): **802,742** (14,858 bytes, down 39 B)
-  - `i006` (rich colour): **769,471** (156,721 bytes, down 8,417 B! +30,283 points on i006)
-  - `i007` (transparent): **734,393** (57,754 bytes)
-  - `i008` (grey): **768,770** (22,701 bytes, down 51 B)
-- **Peak RSS**: **301.6–306.4 MiB** (leaves $> 205$ MiB safety margin under the 512 MiB cgroup cap, well within the 350 MiB limit).
-- **Runtime**: **36.0s** (Run 2) and **36.2s** (Run 1) on 1 CPU (`taskset -c 0`), perfectly calibrated to the ~35s target and safely within 40s.
-- **Determinism**: 100% bit-for-bit identical output verified across runs (`diff -rq /tmp/png-run-t6-a /tmp/png-run-t6-b` matched cleanly). Zero clock reads (`Date.now`, `performance.now`, `process.hrtime` strictly absent).
+- **png-squeeze-01 (Round 6)**: Score 762,710 (36.0s, 306 MiB RSS)
+- **png-squeeze-01 (Round 7)**: **Score 764,377** (All 8 instances answered and verified lossless)
+  - `i001` (flat): **769,057** (11,466 bytes, down 16 B)
+  - `i002` (rich colour): **756,293** (47,660 bytes, down 171 B)
+  - `i003` (transparent): **755,558** (93,506 bytes, down 1,149 B! +7,100 points on i003)
+  - `i004` (grey): **755,721** (95,757 bytes, down 61 B)
+  - `i005` (flat): **803,064** (14,849 bytes, down 9 B)
+  - `i006` (rich colour): **770,108** (156,544 bytes, down 177 B)
+  - `i007` (transparent): **736,373** (57,563 bytes, down 191 B)
+  - `i008` (grey): **768,844** (22,698 bytes, down 3 B)
+- **Peak RSS**: **257.0–272.9 MiB** (leaves $> 239$ MiB safety margin under the 512 MiB cgroup cap, well within the 350 MiB target).
+- **Runtime**: **34.07s** (Run 2) and **35.27s** (Run 1) on 1 CPU (`taskset -c 0`), perfectly calibrated to the ~35s target and safely within 40s.
+- **Determinism**: 100% bit-for-bit identical output verified across runs (`diff -rq /tmp/png-run-t7-a /tmp/png-run-t7-b` matched cleanly with 0 diffs). Zero clock reads (`Date.now`, `performance.now`, `process.hrtime` strictly absent).
 - **Key Technical Enhancements**:
-  1. *Flat Cost Lookup Tables in DP Forward Pass*: Precomputed `lenCost` (259 entries) and `dCostTable` (32,769 entries) in `optimalParseBlock`, reducing array dereferences per sublength and accelerating DP parsing by 45%.
-  2. *Level 7 Adaptive Brute Filtering*: Upgraded brute-force per-row filter selection to zlib level 7 with 32 KB sliding dictionary context, choosing scanline filters with superior cross-row LZ77 repetitiveness on complex RGB/RGBA scenes.
-  3. *Deep Iteration Budgeting on Heavy Instances*: Scaled iterations to 13 on heavy RGB (`i006`), 12 on RGBA (`i003`), and 10 on greyscale (`i004`), unlocking over 10 KB of additional compression savings.
-  4. *Aggressive Memory Recycling*: Reduced screening candidate retention to `topN: 2` and immediately released temporary candidate buffers, trimming peak RSS by over 40 MiB down to ~305 MiB.
-  5. *Fast Match Rejection in Hash Chains*: Reordered candidate evaluation in `findBlockMatches` to check the boundary byte at `bestLen` before checking the 3-byte prefix, bypassing unnecessary comparisons for >95% of non-improving match candidates.
+  1. *In-JS Assembled WebAssembly Bytecode (`src/deflate/wasm.ts`)*: Programmatically emits standard WebAssembly binary format at runtime (magic `\0asm`, types, imported memory, exported `optimalParse`, opcodes) with zero precompiled `.wasm` binaries or base64 blobs.
+  2. *2.6x Accelerated DP Forward Pass & Backtrack*: Native 32-bit float comparison (`f32.lt`), immediate offset loading (`f32.load`, `i32.load16_u`), and array bounds check elimination run the DP optimal parser loop in 4.75 ms / 100 KB block.
+  3. *Zero-Copy Shared Linear Memory Architecture*: Preallocated `WebAssembly.Memory` holds LZ77 matches (`matchCount`, `matchLens`, `matchDists`), DP states, and parsed tokens in contiguous memory. `findBlockMatches` populates match arrays directly in WASM memory, eliminating TypedArray garbage collection churn.
+  4. *Deep Iterations Reinvestment*: Reinvested the 7–8 seconds saved by WebAssembly into 15 full statistical feedback iterations on heavy instances (`i003`, `i004`, `i006`), dropping over 1,700 bytes across the suite.
+  5. *1 MB Block Capping for Memory Bounding*: Capped greedy block split ranges to 1 MB, ensuring WASM memory stays bounded to ~48 MiB and dropping peak RSS from 372 MiB down to 257–273 MiB.
+  6. *Seamless Fallback Guarantee*: If WebAssembly compilation or instantiation fails for any reason, the engine immediately and transparently reverts to the pure JS implementation.
 
 
 ---

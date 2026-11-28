@@ -38,12 +38,13 @@ export function findBlockMatches(
   head: Int32Array,
   prev: Int32Array,
   same: Uint16Array,
-  maxChain = 128
+  maxChain = 128,
+  outMatches?: BlockMatches
 ): BlockMatches {
   const blockSize = blockEnd - blockStart;
-  const matchCount = new Uint8Array(blockSize);
-  const matchLens = new Uint16Array(blockSize << CAP_SHIFT);
-  const matchDists = new Uint16Array(blockSize << CAP_SHIFT);
+  const matchCount = outMatches ? outMatches.matchCount : new Uint8Array(blockSize);
+  const matchLens = outMatches ? outMatches.matchLens : new Uint16Array(blockSize << CAP_SHIFT);
+  const matchDists = outMatches ? outMatches.matchDists : new Uint16Array(blockSize << CAP_SHIFT);
 
   for (let pos = blockStart; pos < blockEnd; pos++) {
     const relPos = pos - blockStart;
