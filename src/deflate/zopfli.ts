@@ -40,6 +40,8 @@ export interface ZopfliOptions {
   blockRanges?: [number, number][];
   rowBytes?: number;
   numRows?: number;
+  stepBig?: number;
+  splitThreshold?: number;
 }
 
 const WINDOW_SIZE = 32768;
@@ -60,7 +62,7 @@ export function findBlockRangesGreedy(
   numRows: number,
   len: number,
   chunkRows = 2,
-  threshold = 200,
+  threshold = 120,
   maxDepth = 5
 ): [number, number][] {
   const numChunks = Math.ceil(numRows / chunkRows);
@@ -332,7 +334,8 @@ function planBlock(
   dpDist: Uint16Array,
   lenCost: Float32Array,
   dCostTable: Float32Array,
-  wasmViews?: WasmBlockViews | null
+  wasmViews?: WasmBlockViews | null,
+  stepBig = 4
 ): EncodedBlockPlan {
   const blockSize = blockEnd - blockStart;
   const useWasm = wasmViews !== null && wasmViews !== undefined && isWasmAvailable();
@@ -403,7 +406,7 @@ function planBlock(
       wasmTables.litCosts.set(litCosts);
       wasmTables.lenCost.set(lenCost);
       wasmTables.dCostTable.set(dCostTable);
-      tokenCount = runOptimalParseWasm(blockSize, 4);
+      tokenCount = runOptimalParseWasm(blockSize, stepBig);
     } else {
       tokenCount = optimalParseBlock(
         data,
@@ -560,6 +563,7 @@ export function deflateZopfli(data: Uint8Array, options: ZopfliOptions = {}): Ui
   const numIterations = options.numIterations ?? 2;
   const maxChain = options.maxChain ?? 128;
   const splitBlocks = options.splitBlocks ?? false;
+  const stepBig = options.stepBig ?? 4;
 
   const len = data.length;
   if (len === 0) {
@@ -573,7 +577,8 @@ export function deflateZopfli(data: Uint8Array, options: ZopfliOptions = {}): Ui
   let blockRanges: [number, number][] = options.blockRanges ?? [];
   if (blockRanges.length === 0) {
     if (splitBlocks && options.rowBytes && options.numRows) {
-      blockRanges = findBlockRangesGreedy(data, same, options.rowBytes, options.numRows, len);
+      const th = options.splitThreshold ?? 150;
+      blockRanges = findBlockRangesGreedy(data, same, options.rowBytes, options.numRows, len, 2, th);
     } else if (splitBlocks && len >= 131072) {
       const mid = (len >>> 1) & ~0x7ff;
       blockRanges.push([0, mid]);
@@ -641,7 +646,8 @@ export function deflateZopfli(data: Uint8Array, options: ZopfliOptions = {}): Ui
       dpDist,
       lenCost,
       dCostTable,
-      wasmViews
+      wasmViews,
+      stepBig
     );
     const finalTokenLens = wasmViews ? wasmViews.tokenLens : tokenLens;
     const finalTokenDists = wasmViews ? wasmViews.tokenDists : tokenDists;

@@ -53,37 +53,53 @@ function processInstance(id: string): void {
 
   let maxChain = 256;
   let numIterations = 4;
+  let splitThreshold = 150;
+  let stepBig = 4;
 
   if (ct === 3) {
-    // Palette screenshots (i001, i005): compact 1-byte raster, deep chains
+    // Palette screenshots (i001, i005): compact 1-byte raster, deep chains, stepBig=1
     maxChain = 512;
-    numIterations = 8;
+    numIterations = 11;
+    splitThreshold = 100;
+    stepBig = 1;
   } else if (ct === 0) {
     // Greyscale screenshots (i004, i008): 1-byte raster, deep chains
     if (choice === 'brute') {
       maxChain = 512;
       numIterations = 14;
+      splitThreshold = 150;
+      stepBig = 4;
     } else {
       maxChain = 512;
       numIterations = 8;
+      splitThreshold = 200;
+      stepBig = 1;
     }
   } else if (ct === 2) {
     // RGB screenshots (i002, i006)
     if (choice === 'brute') {
       maxChain = 256;
       numIterations = 14;
+      splitThreshold = 150;
+      stepBig = 4;
     } else {
       maxChain = 384;
-      numIterations = 7;
+      numIterations = 8;
+      splitThreshold = 150;
+      stepBig = 2;
     }
   } else if (ct === 6) {
     // RGBA screenshots (i003, i007)
     if (choice === 'brute') {
       maxChain = 384;
-      numIterations = 15;
+      numIterations = 19;
+      splitThreshold = 150;
+      stepBig = 4;
     } else {
       maxChain = 256;
-      numIterations = 6;
+      numIterations = 7;
+      splitThreshold = 120;
+      stepBig = 2;
     }
   }
 
@@ -95,6 +111,8 @@ function processInstance(id: string): void {
       splitBlocks: true,
       rowBytes: width * target.form.bpp + 1,
       numRows: height,
+      splitThreshold,
+      stepBig,
     });
     const fileBytes1 = chunkOverhead(target.form) + 12 + z1.length;
     if (fileBytes1 < bestFileBytes) {

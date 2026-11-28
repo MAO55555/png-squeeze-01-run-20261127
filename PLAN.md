@@ -403,6 +403,16 @@ In Round 7, the core bottleneck of the Zopfli-style Deflate engine—the inner d
    - Practice score: **764,377** (up from 762,710; all 8 instances lossless verified).
    - Determinism: 100% bit-for-bit identical across runs verified via `diff -rq /tmp/png-run-t7-a /tmp/png-run-t7-b`.
 
+7. **Round 8 Verification on Limited Harness (Quality Reinvestment Pass)**:
+   - Peak RSS: **273.6–304.4 MiB** (well below 350 MiB target).
+   - Wall time: **37.22s–37.85s** on 1 CPU (`taskset -c 0`, comfortably under the 40s target).
+   - Practice score: **765,703** (+1,326 points above Round 7; all 8 instances lossless verified).
+   - Determinism: 100% bit-for-bit identical across runs verified via `diff -rq /tmp/png-run-t8-a /tmp/png-run-t8-b` (0 diffs).
+   - Key enhancements:
+     - Adaptive DP sublength step density: exhaustive step (`stepBig = 1`) on high-yield palette/small instances (`i001`, `i005`, `i008`), step 2 on medium instances (`i002`, `i007`), step 4 on large brute instances (`i003`, `i004`, `i006`).
+     - Deep iterations reinvestment: 19 statistical feedback iterations on `i003`, reducing its compressed size by an additional 789 bytes.
+     - Per-class block split threshold calibration: tuned thresholds for palette (100), transparency UI (120), and greyscale UI (200).
+
 ---
 
 ## 13. Conclusion
