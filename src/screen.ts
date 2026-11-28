@@ -37,7 +37,7 @@ export function generateForms(rgba: Uint8Array, width: number, height: number, e
   const forms: FormCandidate[] = [];
 
   if (colours !== null) {
-    const strategies: PaletteStrategy[] = ['count', 'luminance', 'occurrence', 'adjacency'];
+    const strategies: PaletteStrategy[] = ['occurrence', 'adjacency', 'count', 'luminance'];
     for (const strat of strategies) {
       let filters = PALETTE_FILTERS[strat];
       if (!enableBrute) {

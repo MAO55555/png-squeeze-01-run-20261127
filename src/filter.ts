@@ -34,7 +34,7 @@ export function pairsOf(row: Uint8Array, seen: Uint32Array, stamp: number): numb
 }
 
 const BRUTE_CONTEXT = 32768;
-const BRUTE_LEVEL = 4;
+const BRUTE_LEVEL = 7;
 
 /**
  * Filter whole image raster into PNG raw scanlines (each row preceded by filter byte).

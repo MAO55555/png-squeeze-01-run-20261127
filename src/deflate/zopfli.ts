@@ -50,7 +50,7 @@ export function findBlockRangesGreedy(
   rowBytes: number,
   numRows: number,
   len: number,
-  chunkRows = 4,
+  chunkRows = 2,
   threshold = 200,
   maxDepth = 5
 ): [number, number][] {
@@ -179,7 +179,8 @@ function optimalParseBlock(
   blockEnd: number,
   matches: BlockMatches,
   litCosts: Float32Array,
-  distCosts: Float32Array,
+  lenCost: Float32Array,
+  dCostTable: Float32Array,
   tokenLens: Uint16Array,
   tokenDists: Uint16Array,
   dpCost: Float32Array,
@@ -220,14 +221,12 @@ function optimalParseBlock(
         if (ml < 3) continue;
 
         const md = matchDists[base + m];
-        const dCode = DIST_TO_CODE[md];
-        const dCost = distCosts[dCode] + DIST_TO_EXTRA[md];
+        const baseCost = c + dCostTable[md];
 
         // 1. Direct small lengths up to 16
         const maxDirect = Math.min(16, ml);
         for (let sl = Math.max(3, prevL + 1); sl <= maxDirect; sl++) {
-          const slCode = LENGTH_TO_CODE[sl];
-          const sCost = c + litCosts[slCode] + LENGTH_TO_EXTRA[sl] + dCost;
+          const sCost = baseCost + lenCost[sl];
           if (sCost < dpCost[relPos + sl]) {
             dpCost[relPos + sl] = sCost;
             dpFrom[relPos + sl] = relPos;
@@ -238,8 +237,7 @@ function optimalParseBlock(
         // 2. Above 16: steps of 4 and near-maximum boundaries
         if (ml > 16) {
           for (let sl = Math.max(17, prevL + 1); sl < ml - 2; sl += 4) {
-            const slCode = LENGTH_TO_CODE[sl];
-            const sCost = c + litCosts[slCode] + LENGTH_TO_EXTRA[sl] + dCost;
+            const sCost = baseCost + lenCost[sl];
             if (sCost < dpCost[relPos + sl]) {
               dpCost[relPos + sl] = sCost;
               dpFrom[relPos + sl] = relPos;
@@ -247,8 +245,7 @@ function optimalParseBlock(
             }
           }
           for (let sl = Math.max(17, ml - 2); sl <= ml; sl++) {
-            const slCode = LENGTH_TO_CODE[sl];
-            const sCost = c + litCosts[slCode] + LENGTH_TO_EXTRA[sl] + dCost;
+            const sCost = baseCost + lenCost[sl];
             if (sCost < dpCost[relPos + sl]) {
               dpCost[relPos + sl] = sCost;
               dpFrom[relPos + sl] = relPos;
@@ -306,7 +303,9 @@ function planBlock(
   tokenDists: Uint16Array,
   dpCost: Float32Array,
   dpFrom: Int32Array,
-  dpDist: Uint16Array
+  dpDist: Uint16Array,
+  lenCost: Float32Array,
+  dCostTable: Float32Array
 ): EncodedBlockPlan {
   const seedLitFreqs = new Uint32Array(286);
   const seedDistFreqs = new Uint32Array(30);
@@ -354,13 +353,21 @@ function planBlock(
   const distFreqs = new Uint32Array(30);
 
   for (let it = 0; it < numIterations; it++) {
+    for (let l = 3; l <= 258; l++) {
+      lenCost[l] = litCosts[LENGTH_TO_CODE[l]] + LENGTH_TO_EXTRA[l];
+    }
+    for (let d = 1; d <= 32768; d++) {
+      dCostTable[d] = distCosts[DIST_TO_CODE[d]] + DIST_TO_EXTRA[d];
+    }
+
     tokenCount = optimalParseBlock(
       data,
       blockStart,
       blockEnd,
       matches,
       litCosts,
-      distCosts,
+      lenCost,
+      dCostTable,
       tokenLens,
       tokenDists,
       dpCost,
@@ -537,6 +544,8 @@ export function deflateZopfli(data: Uint8Array, options: ZopfliOptions = {}): Ui
   const dpDist = new Uint16Array(maxBlockSize + 1);
   const tokenLens = new Uint16Array(maxBlockSize);
   const tokenDists = new Uint16Array(maxBlockSize);
+  const lenCost = new Float32Array(259);
+  const dCostTable = new Float32Array(32769);
 
   const head = new Int32Array(HASH_SIZE).fill(-1);
   const prev = new Int32Array(WINDOW_SIZE).fill(-1);
@@ -563,7 +572,9 @@ export function deflateZopfli(data: Uint8Array, options: ZopfliOptions = {}): Ui
       tokenDists,
       dpCost,
       dpFrom,
-      dpDist
+      dpDist,
+      lenCost,
+      dCostTable
     );
     emitBlock(writer, plan, tokenLens, tokenDists, isFinal);
   }

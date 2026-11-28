@@ -23,7 +23,7 @@ function processInstance(id: string): void {
   const { width, height, rgba } = decoded;
 
   // 1. Screen candidates across forms and filters at standard scale level
-  const candidates = screenTop(rgba, width, height, { enableBrute: true, zlibLevel: 6, topN: 3 });
+  const candidates = screenTop(rgba, width, height, { enableBrute: true, zlibLevel: 6, topN: 2 });
   
   // When 'pairs' is ranked #1 (e.g. i006), brute force filter yields superior LZ77 repetitions
   let target = candidates[0];
@@ -31,6 +31,7 @@ function processInstance(id: string): void {
     const bruteCand = candidates.find((c) => c.choice === 'brute');
     if (bruteCand) target = bruteCand;
   }
+  candidates.length = 0; // Release unused candidate buffers immediately
 
   let bestIdat = target.zlibStream;
   let bestForm = target.form;
@@ -51,33 +52,38 @@ function processInstance(id: string): void {
   const choice = target.choice;
 
   let maxChain = 256;
-  let numIterations = 3;
+  let numIterations = 4;
 
   if (ct === 3) {
     // Palette screenshots (i001, i005): compact 1-byte raster, deep chains
     maxChain = 512;
-    numIterations = 3;
+    numIterations = 5;
   } else if (ct === 0) {
     // Greyscale screenshots (i004, i008): 1-byte raster, deep chains
-    maxChain = 512;
-    numIterations = choice === 'brute' ? 4 : 3;
+    if (choice === 'brute') {
+      maxChain = 512;
+      numIterations = 10;
+    } else {
+      maxChain = 512;
+      numIterations = 5;
+    }
   } else if (ct === 2) {
     // RGB screenshots (i002, i006)
     if (choice === 'brute') {
       maxChain = 256;
-      numIterations = 5;
+      numIterations = 13;
     } else {
       maxChain = 256;
-      numIterations = 3;
+      numIterations = 4;
     }
   } else if (ct === 6) {
     // RGBA screenshots (i003, i007)
     if (choice === 'brute') {
       maxChain = 256;
-      numIterations = 4;
+      numIterations = 12;
     } else {
-      maxChain = 256;
-      numIterations = 3;
+      maxChain = 128;
+      numIterations = 2;
     }
   }
 

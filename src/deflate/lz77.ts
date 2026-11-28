@@ -79,13 +79,12 @@ export function findBlockMatches(
       const dist = pos - matchPos;
       if (dist > WINDOW_SIZE || dist <= 0) break;
 
-      // Candidate must match first byte and 3-byte prefix
-      if (
-        data[matchPos] === data[pos] &&
-        data[matchPos + 1] === data[pos + 1] &&
-        data[matchPos + 2] === data[pos + 2]
-      ) {
-        if (bestLen < MIN_MATCH || data[matchPos + bestLen] === data[pos + bestLen]) {
+      if (bestLen < MIN_MATCH || data[matchPos + bestLen] === data[pos + bestLen]) {
+        if (
+          data[matchPos] === data[pos] &&
+          data[matchPos + 1] === data[pos + 1] &&
+          data[matchPos + 2] === data[pos + 2]
+        ) {
           let l = Math.min(sameRun, same[matchPos]);
           while (l < maxL && data[matchPos + l] === data[pos + l]) {
             l++;
