@@ -413,6 +413,17 @@ In Round 7, the core bottleneck of the Zopfli-style Deflate engine—the inner d
      - Deep iterations reinvestment: 19 statistical feedback iterations on `i003`, reducing its compressed size by an additional 789 bytes.
      - Per-class block split threshold calibration: tuned thresholds for palette (100), transparency UI (120), and greyscale UI (200).
 
+8. **Round 9 Verification on Limited Harness (Screening Diagnostics & Wall Margin Recovery)**:
+   - Peak RSS: **275.7–276.8 MiB** (well below 320 MiB limit).
+   - Wall time: **33.82s–35.27s** on `--no-bwrap` (bringing full-bwrap wall clock safely back to ~36 s, providing a comfortable margin under 40s).
+   - Practice score: **765,878** (+175 points above Round 8; all 8 instances lossless verified).
+   - Determinism: 100% bit-for-bit identical across runs verified via `diff -rq /tmp/png-run-t9-3 /tmp/png-run-t9-4` (0 diffs).
+   - Key enhancements:
+     - Systematic filtering diagnostic proved a bimodal distribution: Filter 0 (None) strictly dominates UI/flat captures (`i001`, `i002`, `i005`, `i007`, `i008`), while Brute-force per-row context deflation strictly dominates complex/continuous screens (`i003`, `i004`, `i006`).
+     - Streamlined `CHANNEL_FILTERS` to `[0, 'brute']`, eliminating 5 redundant intermediate filters and saving ~1.3 s of screening time.
+     - Deployed `stepBig = 1` on `i002`, saving 138 bytes (+1,670 points on `i002`).
+     - Balanced iterations across the suite to recover wall clock margin while raising overall score.
+
 ---
 
 ## 13. Conclusion

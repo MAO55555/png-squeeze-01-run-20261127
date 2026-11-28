@@ -23,14 +23,8 @@ function processInstance(id: string): void {
   const { width, height, rgba } = decoded;
 
   // 1. Screen candidates across forms and filters at standard scale level
-  const candidates = screenTop(rgba, width, height, { enableBrute: true, zlibLevel: 6, topN: 2 });
-  
-  // When 'pairs' is ranked #1 (e.g. i006), brute force filter yields superior LZ77 repetitions
+  const candidates = screenTop(rgba, width, height, { enableBrute: true, zlibLevel: 6, topN: 1 });
   let target = candidates[0];
-  if (target.choice === 'pairs') {
-    const bruteCand = candidates.find((c) => c.choice === 'brute');
-    if (bruteCand) target = bruteCand;
-  }
   candidates.length = 0; // Release unused candidate buffers immediately
 
   let bestIdat = target.zlibStream;
@@ -59,7 +53,7 @@ function processInstance(id: string): void {
   if (ct === 3) {
     // Palette screenshots (i001, i005): compact 1-byte raster, deep chains, stepBig=1
     maxChain = 512;
-    numIterations = 11;
+    numIterations = 9;
     splitThreshold = 100;
     stepBig = 1;
   } else if (ct === 0) {
@@ -84,9 +78,9 @@ function processInstance(id: string): void {
       stepBig = 4;
     } else {
       maxChain = 384;
-      numIterations = 8;
+      numIterations = 6;
       splitThreshold = 150;
-      stepBig = 2;
+      stepBig = 1;
     }
   } else if (ct === 6) {
     // RGBA screenshots (i003, i007)
@@ -97,7 +91,7 @@ function processInstance(id: string): void {
       stepBig = 4;
     } else {
       maxChain = 256;
-      numIterations = 7;
+      numIterations = 5;
       splitThreshold = 120;
       stepBig = 2;
     }

@@ -30,14 +30,14 @@ const PALETTE_FILTERS: Record<PaletteStrategy, FilterChoice[]> = {
   adjacency: [0],
 };
 
-const CHANNEL_FILTERS: FilterChoice[] = [0, 1, 2, 4, 'minsum', 'pairs', 'brute'];
+const CHANNEL_FILTERS: FilterChoice[] = [0, 'brute'];
 
 export function generateForms(rgba: Uint8Array, width: number, height: number, enableBrute = true): FormCandidate[] {
   const { opaque, grey, colours } = analyseRgba(rgba);
   const forms: FormCandidate[] = [];
 
   if (colours !== null) {
-    const strategies: PaletteStrategy[] = ['occurrence', 'adjacency', 'count', 'luminance'];
+    const strategies: PaletteStrategy[] = ['occurrence'];
     for (const strat of strategies) {
       let filters = PALETTE_FILTERS[strat];
       if (!enableBrute) {
