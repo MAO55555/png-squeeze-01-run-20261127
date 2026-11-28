@@ -42,6 +42,7 @@ export interface ZopfliOptions {
   numRows?: number;
   stepBig?: number;
   splitThreshold?: number;
+  maxBlockBytes?: number;
 }
 
 const WINDOW_SIZE = 32768;
@@ -63,7 +64,8 @@ export function findBlockRangesGreedy(
   len: number,
   chunkRows = 2,
   threshold = 120,
-  maxDepth = 5
+  maxDepth = 5,
+  maxBlockBytes = 1000000
 ): [number, number][] {
   const numChunks = Math.ceil(numRows / chunkRows);
   const chunkLit = Array.from({ length: numChunks }, () => new Uint32Array(286));
@@ -181,7 +183,7 @@ export function findBlockRangesGreedy(
   for (let i = 0; i < rows.length - 1; i++) {
     rawRanges.push([rows[i] * rowBytes, rows[i + 1] * rowBytes]);
   }
-  const maxBlockBytes = 1000000;
+  // maxBlockBytes is passed as argument
   const ranges: [number, number][] = [];
   for (const [s, e] of (rawRanges.length > 0 ? rawRanges : [[0, len]] as [number, number][])) {
     const sz = e - s;
@@ -578,7 +580,8 @@ export function deflateZopfli(data: Uint8Array, options: ZopfliOptions = {}): Ui
   if (blockRanges.length === 0) {
     if (splitBlocks && options.rowBytes && options.numRows) {
       const th = options.splitThreshold ?? 150;
-      blockRanges = findBlockRangesGreedy(data, same, options.rowBytes, options.numRows, len, 2, th);
+      const mbb = options.maxBlockBytes ?? 1000000;
+      blockRanges = findBlockRangesGreedy(data, same, options.rowBytes, options.numRows, len, 2, th, 5, mbb);
     } else if (splitBlocks && len >= 131072) {
       const mid = (len >>> 1) & ~0x7ff;
       blockRanges.push([0, mid]);

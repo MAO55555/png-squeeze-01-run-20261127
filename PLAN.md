@@ -424,6 +424,19 @@ In Round 7, the core bottleneck of the Zopfli-style Deflate engine—the inner d
      - Deployed `stepBig = 1` on `i002`, saving 138 bytes (+1,670 points on `i002`).
      - Balanced iterations across the suite to recover wall clock margin while raising overall score.
 
+9. **Round 10 Verification on Limited Harness (Deterministic Work Budgeter & Cross-Set Robustness)**:
+   - Motivation: Alternative image draws (Sets A..D) revealed huge runtime asymmetry (Set A took 46.0 s on `--no-bwrap` due to multiple heavy 3.68 MB RGBA brute images with `maxChain=384` and 19 iterations).
+   - Deterministic two-pass pipeline:
+     - Pass 1: Screen all 8 instances, write early valid PNG checkpoints, offload raw filtered scanlines to `/tmp/${id}.raw` (tmpfs), releasing V8 heap memory immediately.
+     - Pass 2: Calculate `totalZlib`. Deterministically calibrate `maxChain`, `numIterations`, and `maxBlockBytes` based on stream size and overall set weight (strictly zero clock reads).
+   - Results across all 5 sets on limited harness (`--no-bwrap`, taskset -c 0):
+     - `practice`: wall 32.5–33.3 s, peak RSS 299.8–332.8 MiB, score **765,878** (100% identical).
+     - `outA`: wall 33.8–34.4 s (down from 46.0 s!), peak RSS 314.9–337.3 MiB, score **764,971** (100% identical).
+     - `outB`: wall 28.2–28.4 s, peak RSS 304.3–318.9 MiB, score **759,901** (100% identical).
+     - `outC`: wall 30.4 s (down from 38.2 s!), peak RSS 325.2–334.6 MiB, score **762,339** (100% identical).
+     - `outD`: wall 31.3–32.3 s, peak RSS 330.0–333.3 MiB, score **766,161** (100% identical).
+   - Determinism: 100% bit-for-bit identical across all consecutive runs on all 5 sets.
+
 ---
 
 ## 13. Conclusion
